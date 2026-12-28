@@ -1,6 +1,6 @@
 # EvoHarness: 递归自我改进（RSI）综述与冻结参数框架级最小闭环实证
 
-本项目为深圳大学研究生《深度学习》课程期末大作业完整代码仓库与中文 LaTeX 技术报告，包含两部分核心成果：
+               
 
 1. **递归自我改进（RSI）综述报告**（[report/main.pdf](report/main.pdf) 第一部分，第 1–4 章）：构建参数级（$\theta_t$）与框架级（$\mathcal{H}_t$）双轨形式化框架，系统梳理 2022–2026 年 35 篇代表性研究，推导生成--验证不对称性与不完美验证自我修正悖论的贝叶斯解析相界，剖析五大核心技术瓶颈并构建三层不可变信任根纵深治理架构。
 2. **最小闭环实证系统 `EvoHarness` 与 100 题双难度基准**（第二部分，第 5–7 章及本仓库代码）：在冻结基础大模型参数（`deepseek-flash`，关闭内建思维链）条件下，自主诊断沙箱执行轨迹并持久化改写 Python 控制流源码 `harness.py`，在 100 道原创可验证任务（`AlgoDebug-Bench` 70 题 + 非饱和高难度 `AlgoDebug-Hard` 30 题）上完成 6 组进化/消融/因果干预运行与 70 道未见留出任务评测。
@@ -53,16 +53,7 @@ python data/build_benchmark.py
 python data/build_hard_benchmark.py
 ```
 
-### 3. 零 API 费用重绘全部 8 张中文化矢量插图（基于 `runs/` 真实日志）
-```powershell
-python scripts/gen_v4_survey_figs.py
-python scripts/gen_v4_survey_fig_s3.py
-python scripts/gen_v4_fig1.py
-python scripts/gen_v4_fig23.py
-python scripts/gen_v4_fig45.py
-```
-
-### 4. 重跑完整进化、消融与留出评测（需配置 API 环境变量）
+### 3. 重跑完整进化、消融与留出评测（需配置 API 环境变量）
 配置兼容 OpenAI 接口的环境变量 `EVA_LLM_A_API_KEY` 与 `EVA_LLM_A_MODEL`（默认 `deepseek-flash`）：
 ```powershell
 python scripts/run_evolution.py --variant full --seed 42 --generations 6 --candidates 2
@@ -70,11 +61,3 @@ python scripts/evaluate_final.py
 python scripts/evaluate_hard_and_relaxed.py
 ```
 
-### 5. 编译中文 LaTeX 报告
-```powershell
-cd report
-xelatex main.tex
-bibtex main
-xelatex main.tex
-xelatex main.tex
-```
