@@ -1,0 +1,184 @@
+<hypothesis>Single-shot generation passes public tests 89% but stalls at 78% hidden because the model never gets feedback from actually running the code, and it never exercises corner cases the hidden suite probes. Adding (a) sandbox-verified public test repair loop and (b) LLM-synthesized adversarial edge-case tests (empty/degenerate inputs, ties, state isolation, strict exceptions) with a rollback guard against regressions targets exactly the public-to-hidden gap while staying well inside the 6-call / 16000-token / 12-exec budget. The rollback guard prevents a bad adversarial test from breaking already-correct code.</hypothesis>
+
+<changes>Rewrote the single-shot harness into a 3-stage pipeline: (1) initial spec-aware generation with explicit edge-case instructions; (2) sandbox execution of `public_tests` with up to 2 targeted traceback-repair calls; (3) LLM-generated adversarial edge-case test suite run in the sandbox, with a guarded repair pass that is only accepted if public tests still pass and the adversarial suite improves. All budget/timeout gates are defensive so the harness can never crash with BudgetExceededError. Restored the required `def solve(task, llm, sandbox) -> str` entry point.</changes>
+
+<code_python>
+"""
+Generation 2 Harness (gen_2_adv_verify):
+
+Single-shot initial generation followed by (a) sandbox-verified public test repair loop,
+and (b) LLM-synthesized adversarial edge-case tests with rollback-protected repair.
+Closes the public->hidden gap while staying within 6 LLM calls / 16000 tokens / 12 execs.
+
+Contract:
+    def solve(task: dict, llm, sandbox) -> str
+"""
+
+import re
+
+HARNESS_VERSION = "gen_2_adv_verify"
+HARNESS_NOTES = (
+    "Initial gen + public-test verify/repair loop + adversarial edge-case test synthesis "
+    "+ guarded adv-repair with rollback. All budget/timeout gates are defensive."
+)
+
+
+def _extract_code(text: str) -> str:
+    if not text:
+        return ""
+    lines = text.splitlines()
+    blocks = []
+    in_block = False
+    buf = []
+    for ln in lines:
+        st = ln.strip()
+        if not in_block:
+            if re.match(r"^```(?:python|py)?\s*$", st, flags=re.IGNORECASE):
+                in_block = True
+                buf = []
+        else:
+            if st == "```":
+                blocks.append("\n".join(buf).strip())
+                in_block = False
+                buf = []
+            else:
+                buf.append(ln)
+    if in_block and buf:
+        blocks.append("\n".join(buf).strip())
+    if blocks:
+        return max(blocks, key=len).strip()
+    return text.strip()
+
+
+def _budget_ok(llm, min_tokens: int = 200) -> bool:
+    try:
+        return llm.remaining_calls > 0 and llm.remaining_tokens > min_tokens
+    except Exception:
+        return False
+
+
+def _gen(llm, messages, temperature: float = 0.2, max_tokens: int = 1600) -> str:
+    if not _budget_ok(llm):
+        return ""
+    try:
+        tok = min(max_tokens, max(200, int(llm.remaining_tokens) - 150))
+    except Exception:
+        tok = max_tokens
+    try:
+        return llm.generate(messages, temperature=temperature, max_tokens=tok) or ""
+    except Exception:
+        return ""
+
+
+def _run_tests(sandbox, code: str, tests: str) -> dict:
+    try:
+        if sandbox.remaining_execs <= 0:
+            return {"passed": False, "stderr": "no exec budget", "error_type": "budget"}
+    except Exception:
+        return {"passed": False, "stderr": "sandbox unavailable", "error_type": "harness"}
+    try:
+        res = sandbox.run_code(code, tests, timeout=3.0)
+        return res if isinstance(res, dict) else {"passed": False, "stderr": "bad sandbox result"}
+    except Exception as e:
+        return {"passed": False, "stderr": str(e), "error_type": "harness_error"}
+
+
+def _generate_initial(llm, prompt: str, starter: str) -> str:
+    sys_msg = (
+        "You are an expert Python engineer. Write self-contained code that satisfies the specification exactly. "
+        "Pay special attention to: empty/degenerate inputs, boundary/off-by-one cases, tie-breaking order, "
+        "state isolation across calls, strict error (ValueError) handling where the spec requires it, "
+        "and efficient O(n log n) or better algorithms. "
+        "Return ONLY valid Python inside one ```python ... ``` block."
+    )
+    user = prompt
+    if starter:
+        user += "\n\nExisting code (may contain bugs; fix every defect):\n```python\n" + starter + "\n```"
+    text = _gen(
+        llm,
+        [{"role": "system", "content": sys_msg}, {"role": "user", "content": user}],
+        temperature=0.15,
+        max_tokens=2000,
+    )
+    return _extract_code(text)
+
+
+def _repair(llm, prompt: str, starter: str, code: str, tests: str, res) -> str:
+    stderr = ((res.get("stderr") or "") if isinstance(res, dict) else "")[-1200:]
+    stdout = ((res.get("stdout") or "") if isinstance(res, dict) else "")[-300:]
+    err_type = (res.get("error_type") or "") if isinstance(res, dict) else ""
+    sys_msg = (
+        "You are an expert Python debugger. The code below FAILS some tests. "
+        "Carefully analyze the failing assertion/traceback, identify the root cause, and "
+        "return a FULL corrected implementation in one ```python ... ``` block. "
+        "Fix edge cases (empty/degenerate inputs, negative/zero values, ties, boundary conditions, "
+        "state isolation, strict ValueErrors, complexity). Do not repeat the error."
+    )
+    user = prompt
+    if starter:
+        user += "\n\nOriginal starter code:\n```python\n" + starter + "\n```"
+    user += "\n\nCurrent (failing) code:\n```python\n" + code + "\n```"
+    if tests:
+        user += "\n\nTest suite (partial):\n```python\n" + tests[:1800] + "\n```"
+    user += "\n\nFailure (error_type=" + err_type + "):\n" + stderr
+    if stdout:
+        user += "\n\nstdout tail:\n" + stdout
+    user += "\n\nReturn the corrected full implementation."
+    text = _gen(
+        llm,
+        [{"role": "system", "content": sys_msg}, {"role": "user", "content": user}],
+        temperature=0.15,
+        max_tokens=2000,
+    )
+    new_code = _extract_code(text)
+    return new_code if new_code.strip() else code
+
+
+def _gen_adversarial(llm, prompt: str, entry: str) -> str:
+    sys_msg = (
+        "You are a test engineer. Given a Python spec, write a SHORT standalone Python test script "
+        "using plain `assert` statements that stress-tests hidden edge cases: empty/degenerate inputs, "
+        "zero/negative values, tie-breaking, boundary conditions, state isolation across repeated calls, "
+        "and strict exception handling. The implementation is defined at the TOP of the same module, "
+        "so reference it directly by name (do NOT use imports, do NOT redefine it). "
+        "Return ONLY a ```python ... ``` block with NO extra text."
+    )
+    user = (
+        "Spec:\n" + prompt
+        + ("\n\nEntry point name: " + entry if entry else "")
+        + "\n\nWrite 10-18 assertions stressing edge cases the public tests likely miss. "
+        "Only assert behavior actually documented in the spec."
+    )
+    text = _gen(
+        llm,
+        [{"role": "system", "content": sys_msg}, {"role": "user", "content": user}],
+        temperature=0.35,
+        max_tokens=900,
+    )
+    return _extract_code(text)
+
+
+def solve(task: dict, llm, sandbox) -> str:
+    prompt = task.get("prompt", "") or ""
+    starter = task.get("starter_code", "") or ""
+    public_tests = task.get("public_tests", "") or ""
+    entry = task.get("entry_point", "") or ""
+
+    code = _generate_initial(llm, prompt, starter)
+
+    # ---- Stage 1: public-test verification + targeted repair loop ----
+    public_passed = True
+    res = None
+    if public_tests:
+        res = _run_tests(sandbox, code, public_tests)
+        public_passed = bool(res.get("passed", False))
+
+    repairs = 0
+    while (not public_passed) and repairs < 2:
+        try:
+            exec_ok = sandbox.remaining_execs > 0
+        except Exception:
+            exec_ok = False
+        if not (_budget_ok(llm) and exec_ok):
+            break
+        candidate

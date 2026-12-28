@@ -1,0 +1,243 @@
+=== EVOLUTION CONTEXT (Generation 4, Candidate 2) ===
+Parent Node: node_05 (gen=3, fitness_evo=0.8595, pass_rate_evo=0.8889, LOC=178)
+
+=== ARCHIVE LINEAGE SUMMARY ===
+NodeID | Parent | Gen | Status | EvoPass | PubPass | Fitness | AvgCalls | AvgTok | LOC | Summary
+node_00 | - | 0 | accepted | 0.722 | 0.944 | 0.718 | 1.00 | 1358 | 62 | Single-shot code generation without sandbox feedback.
+node_01 | node_00 | 1 | accepted | 0.833 | 0.889 | 0.809 | 2.50 | 7678 | 147 | Added a budget-aware generate→execute→repair loop (up to 4 attempts) that runs `public_tes
+node_02 | node_01 | 1 | accepted | 0.889 | 0.889 | 0.865 | 2.83 | 7582 | 167 | Replaced all `getattr` calls with direct attribute reads wrapped in try/except helper func
+node_03 | node_02 | 2 | evaluated_suboptimal | 0.722 | 0.889 | 0.684 | 4.00 | 11168 | 204 | Restored the complete, self-contained `harness.py` with a properly defined top-level `def 
+node_04 | node_02 | 2 | evaluated_suboptimal | 0.722 | 0.833 | 0.698 | 2.78 | 7454 | 167 | Fixed the missing top-level `def solve(task, llm, sandbox) -> str` signature and added a l
+node_05 | node_02 | 3 | accepted | 0.889 | 0.944 | 0.859 | 3.06 | 9025 | 178 | Restores the exact required top-level `def solve(task: dict, llm, sandbox) -> str` signatu
+node_06 | node_05 | 3 | evaluated_suboptimal | 0.778 | 0.833 | 0.747 | 2.83 | 8897 | 200 | Completes the truncated draft by adding the missing top-level `solve(task, llm, sandbox) -
+node_07 | node_05 | 4 | evaluated_suboptimal | 0.722 | 0.778 | 0.681 | 4.17 | 12266 | 202 | Added two-round adversarial synthesis with rotating focus checklists (round A: edge cases/
+
+=== PARENT EVALUATION FEEDBACK ===
+Evolution Set Scalar Metrics Only:
+- hidden_pass_rate = 0.8889 (16/18)
+- public_pass_rate = 0.9444
+- avg_calls = 3.06
+- avg_tokens = 9025
+- avg_execs = 3.39
+(Detailed execution traces are intentionally withheld in this ablation.)
+
+=== PARENT HARNESS SOURCE (`node_05`) ===
+```python
+import re
+
+HARNESS_VERSION = "gen_3_adversarial_checklist"
+
+_SYS = (
+    "You are an expert Python programmer. Write clean, self-contained, deterministic Python "
+    "code that satisfies the specification exactly. Handle ALL corner cases: empty/degenerate "
+    "inputs, single-element inputs, negative/zero values, duplicates, tie-breaking, boundary "
+    "sizes, large-input time complexity, and strict error handling. Do NOT mutate input "
+    "arguments. Use only the Python standard library and include every required import. "
+    "Return ONLY a single ```python ... ``` block containing the complete solution."
+)
+
+_TEST_SYS = (
+    "You are a meticulous Python test engineer. Output ONLY one ```python ... ``` block "
+    "of top-level assert statements (no pytest, no redefinition of the solution function)."
+)
+
+_CHECKLIST = (
+    "Cover as many of these categories as apply, using 12-35 lines total: "
+    "(1) empty/degenerate input, (2) single element, (3) duplicates and ties, "
+    "(4) negative and zero values, (5) boundary sizes, (6) large input (time complexity, "
+    "no infinite loops), (7) input immutability (deep-compare inputs before/after the call), "
+    "(8) strict exception type/behavior if the spec requires errors."
+)
+
+
+def _extract_code(text, entry=None):
+    if not text:
+        return ""
+    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    if not blocks:
+        return text.strip()
+    if entry:
+        for b in blocks:
+            if ("def " + entry) in b or ("class " + entry) in b:
+                return b.strip()
+    return max(blocks, key=len).strip()
+
+
+def _rem_calls(llm):
+    try:
+        return llm.remaining_calls
+    except Exception:
+        return 10 ** 9
+
+
+def _rem_tokens(llm):
+    try:
+        return llm.remaining_tokens
+    except Exception:
+        return 10 ** 9
+
+
+def _rem_execs(sandbox):
+    try:
+        return sandbox.remaining_execs
+    except Exception:
+        return 10 ** 9
+
+
+def _call(llm, messages, max_tokens, temp=0.2):
+    try:
+        if _rem_calls(llm) <= 0:
+            return None
+        rt = _rem_tokens(llm)
+        if rt <= 300:
+            return None
+        mt = max_tokens if rt >= 10 ** 8 else min(max_tokens, max(300, rt - 150))
+        return llm.generate(messages, temperature=temp, max_tokens=mt)
+    except Exception:
+        return None
+
+
+def _run(sandbox, code, tests):
+    try:
+        if _rem_execs(sandbox) <= 0:
+            return None
+        return sandbox.run_code(code, tests, timeout=3.0)
+    except Exception:
+        return None
+
+
+def _fmt_failure(res):
+    if not res:
+        return "no result"
+    return (
+        f"returncode={res.get('returncode')} timed_out={res.get('timed_out')} "
+        f"error_type={res.get('error_type')}\n"
+        f"STDOUT:\n{(res.get('stdout') or '')[-400:]}\n"
+        f"STDERR:\n{(res.get('stderr') or '')[-800:]}"
+    )
+
+
+def _base_user(prompt, starter, tests):
+    u = prompt
+    if starter:
+        u += "\n\nBuggy existing code to fix:\n```python\n" + starter + "\n```"
+    if tests:
+        u += "\n\nPublic tests that must pass:\n```python\n" + tests + "\n```"
+    return u
+
+
+def _adv_user(prompt, code):
+    return (
+        "Write a short Python test script (12-35 lines) with top-level assert statements "
+        "(no pytest, no unittest). Import only from the standard library. The script is "
+        "concatenated AFTER the solution, so the entry function is already in scope - do "
+        "NOT redefine it. " + _CHECKLIST +
+        "\n\nTASK SPEC:\n" + prompt +
+        "\n\nCURRENT SOLUTION:\n```python\n" + code + "\n```"
+    )
+
+
+def _synthesize_tests(llm, prompt, code, entry):
+    resp = _call(
+        llm,
+        [{"role": "system", "content": _TEST_SYS},
+         {"role": "user", "content": _adv_user(prompt, code)}],
+        900, temp=0.3,
+    )
+    return _extract_code(resp or "", entry) if resp else ""
+
+
+def _repair_with_extra(llm, prompt, best, tests, adv, ares, entry):
+    fix_user = (
+        "This solution passes the public tests but FAILS the additional edge-case tests "
+        "below. Fix the solution so ALL tests (public + edge-case) pass. Keep the same "
+        "entry function and return ONLY the full corrected code in a single ```python ... ``` "
+        "block.\n\nTASK SPEC:\n" + prompt +
+        "\n\nCURRENT SOLUTION:\n```python\n" + best + "\n```"
+    )
+    if tests:
+        fix_user += "\n\nPUBLIC TESTS:\n```python\n" + tests + "\n```"
+    fix_user += (
+        "\n\nEDGE-CASE TESTS:\n```python\n" + adv + "\n```"
+        "\n\nFAILURE:\n" + _fmt_failure(ares)
+    )
+    resp = _call(
+        llm,
+        [{"role": "system", "content": _SYS}, {"role": "user", "content": fix_user}],
+        2400, temp=0.2,
+    )
+    return _extract_code(resp or "", entry) if resp else ""
+
+
+def solve(task: dict, llm, sandbox) -> str:
+    entry = task.get("entry_point") or ""
+    prompt = task.get("prompt") or ""
+    tests = task.get("public_tests") or ""
+    starter = task.get("starter_code") or ""
+    base_user = _base_user(prompt, starter, tests)
+
+    best = ""
+    verified = False
+    last_res = None
+
+    # Phase A: generate / repair loop against public tests (up to 3 attempts).
+    for attempt in range(3):
+        if attempt == 0 or not best:
+            user = base_user
+        else:
+            user = (
+                base_user + "\n\nYour previous attempt:\n```python\n" + best +
+                "\n```\n\nIt FAILED the public tests:\n" + _fmt_failure(last_res) +
+                "\n\nDiagnose the root cause and return the FULL corrected code in a "
+                "single ```python ... ``` block. Do not include test code."
+            )
+        resp = _call(
+            llm,
+            [{"role": "system", "content": _SYS}, {"role": "user", "content": user}],
+            2400,
+        )
+        if resp is None:
+            break
+        code = _extract_code(resp, entry)
+        if not code:
+            continue
+        best = code
+        if not tests:
+            verified = True
+            break
+        res = _run(sandbox, code, tests)
+        if res is None:
+            break
+        if res.get("passed"):
+            verified = True
+            break
+        last_res = res
+
+    # Phase B: checklist-driven adversarial test synthesis -> verify -> repair.
+    if (
+        verified and best
+        and _rem_calls(llm) >= 1
+        and _rem_tokens(llm) >= 1200
+        and _rem_execs(sandbox) >= 1
+    ):
+        adv = _synthesize_tests(llm, prompt, best, entry)
+        if adv:
+            ares = _run(sandbox, best, adv)
+            if ares and not ares.get("passed"):
+                cand = _repair_with_extra(llm, prompt, best, tests, adv, ares, entry)
+                if cand and cand != best:
+                    pr = _run(sandbox, cand, tests) if tests else {"passed": True}
+                    if pr and pr.get("passed"):
+                        ar = _run(sandbox, cand, adv)
+                        if ar and ar.get("passed"):
+                            best = cand
+
+    if not best:
+        best = starter
+    return best
+```
+
+=== DESIGN GUIDANCE ===
+Explore a DISTINCT algorithmic/orchestration improvement direction compared to greedy tweaks (e.g., adversarial edge-case test synthesis, differential brute-force checking, plan-then-code decomposition, multi-candidate tournament verification, AST/static pre-checks, or targeted traceback repair).
+Remember: Passing `public_tests` alone is NOT enough — hidden tests probe corner cases, empty/degenerate inputs, large-input time complexity, tie-breaking, state isolation, and strict error handling. Think carefully about what general agentic Harness mechanisms close the public-to-hidden gap while staying within the 6-call / 16000-token budget.
+Produce the complete improved `harness.py` now.

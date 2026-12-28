@@ -1,0 +1,132 @@
+=== EVOLUTION CONTEXT (Generation 1, Candidate 1) ===
+Parent Node: node_00 (gen=0, fitness_evo=0.7765, pass_rate_evo=0.7778, LOC=62)
+
+=== ARCHIVE LINEAGE SUMMARY ===
+NodeID | Parent | Gen | Status | EvoPass | PubPass | Fitness | AvgCalls | AvgTok | LOC | Summary
+node_00 | - | 0 | accepted | 0.778 | 0.889 | 0.777 | 1.00 | 1375 | 62 | Single-shot code generation without sandbox feedback.
+
+=== PARENT EVALUATION FEEDBACK ===
+Evolution Set Performance: hidden_pass_rate=0.778 (14/18), public_pass_rate=0.889 (16/18), public_to_hidden_gap=0.111 (2 tasks passed public tests ONLY and failed hidden tests).
+Resource Usage: avg_calls=1.00, avg_tokens=1375, avg_execs=0.00, harness_crashes=0.
+Error Taxonomy on Failed Tasks: {"AssertionError": 3, "TypeError": 1}
+Category Breakdown: {"parser_dsl": {"total": 5, "passed": 4, "pass_rate": 0.8}, "stateful_sys": {"total": 4, "passed": 3, "pass_rate": 0.75}, "algo_constrained": {"total": 6, "passed": 4, "pass_rate": 0.6667}, "data_transform": {"total": 3, "passed": 3, "pass_rate": 1.0}}
+
+Representative Failed Task Traces (from D_evo):
+
+[Failure 1] category=stateful_sys | status=PASSED_PUBLIC_BUT_FAILED_HIDDEN | error_type=AssertionError | calls=1 | execs=0 | tokens=1129
+HarnessError: None
+Traceback/Stderr:
+Traceback (most recent call last):
+  File "e:\sdxx\.sandbox_tmp\run_485e4473e5e8\runner.py", line 129, in <module>
+    assert kv.delete("x") is False
+AssertionError
+
+[Failure 2] category=algo_constrained | status=PASSED_PUBLIC_BUT_FAILED_HIDDEN | error_type=AssertionError | calls=1 | execs=0 | tokens=1402
+HarnessError: None
+Traceback/Stderr:
+Traceback (most recent call last):
+  File "e:\sdxx\.sandbox_tmp\run_dbb1877467e7\runner.py", line 116, in <module>
+    assert schedule_jobs(jobs2, gap=0, max_jobs=3) == (15, ["a", "b", "c"])
+AssertionError
+
+[Failure 3] category=parser_dsl | status=FAILED_PUBLIC_AND_HIDDEN | error_type=TypeError | calls=1 | execs=0 | tokens=2507
+HarnessError: None
+Traceback/Stderr:
+Traceback (most recent call last):
+  File "e:\sdxx\.sandbox_tmp\run_3b82b89e90d4\runner.py", line 266, in <module>
+    assert glob_match("src/{a,b}_*.py", "src/b_test.py") is True
+  File "e:\sdxx\.sandbox_tmp\run_3b82b89e90d4\runner.py", line 246, in glob_match
+    current = closure(nxt)
+  File "e:\sdxx\.sandbox_tmp\run_3b82b89e90d4\runner.py", line 205, in closure
+    result.add(fr)
+TypeError: unhashable type: 'set'
+
+[Failure 4] category=algo_constrained | status=FAILED_PUBLIC_AND_HIDDEN | error_type=AssertionError | calls=1 | execs=0 | tokens=1093
+HarnessError: None
+Traceback/Stderr:
+Traceback (most recent call last):
+  File "e:\sdxx\.sandbox_tmp\run_87b41066474a\runner.py", line 74, in <module>
+    assert skyline_metrics([(0, 2, 3), (2, 4, 5)]) == {
+AssertionError
+
+=== PARENT HARNESS SOURCE (`node_00`) ===
+```python
+"""
+Generation 0 Baseline Harness (h0_naive.py).
+
+Contract:
+    def solve(task: dict, llm, sandbox) -> str
+
+Available task fields:
+    - task["task_id"]: str
+    - task["category"]: str
+    - task["prompt"]: str  (full problem specification and required signature)
+    - task["entry_point"]: str  (required function or class name)
+    - task["public_tests"]: str  (visible smoke tests runnable in sandbox)
+    - task["starter_code"]: str  (optional existing/buggy code for debugging tasks)
+
+Available interfaces:
+    - llm.generate(messages, temperature=0.2, max_tokens=1800) -> str
+      Properties: llm.remaining_calls, llm.remaining_tokens, llm.max_calls, llm.max_tokens
+    - sandbox.run_code(code: str, test_code: str = "", timeout: float = 3.0) -> dict
+      Returns: {"passed", "returncode", "stdout", "stderr", "timed_out", "elapsed_s", "error_type"}
+      Properties: sandbox.remaining_execs, sandbox.execs_used
+"""
+
+import re
+
+HARNESS_VERSION = "gen_0_naive"
+HARNESS_NOTES = "Baseline single-shot code generation without sandbox execution or self-verification."
+
+
+def _extract_code(text: str) -> str:
+    if not text:
+        return ""
+    lines = text.splitlines()
+    blocks = []
+    in_block = False
+    buf = []
+    for ln in lines:
+        st = ln.strip()
+        if not in_block:
+            if re.match(r"^```(?:python|py)?\s*$", st, flags=re.IGNORECASE):
+                in_block = True
+                buf = []
+        else:
+            if st == "```":
+                blocks.append("\n".join(buf).strip())
+                in_block = False
+                buf = []
+            else:
+                buf.append(ln)
+    if in_block and buf:
+        blocks.append("\n".join(buf).strip())
+    if blocks:
+        return max(blocks, key=len).strip()
+    return text.strip()
+
+
+def solve(task: dict, llm, sandbox) -> str:
+    user_content = task["prompt"]
+    if task.get("starter_code"):
+        user_content += "\n\nExisting code to fix:\n```python\n" + task["starter_code"] + "\n```"
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert Python programmer. Return ONLY valid, concise, self-contained Python code "
+                "inside a ```python ... ``` block that satisfies the specification."
+            ),
+        },
+        {"role": "user", "content": user_content},
+    ]
+    response = llm.generate(messages, temperature=0.2, max_tokens=2600)
+    return _extract_code(response)
+
+```
+
+=== DESIGN GUIDANCE ===
+Focus on the highest-impact structural bottleneck observed in the parent.
+Remember: Passing `public_tests` alone is NOT enough — hidden tests probe corner cases, empty/degenerate inputs, large-input time complexity, tie-breaking, state isolation, and strict error handling. Think carefully about what general agentic Harness mechanisms close the public-to-hidden gap while staying within the 6-call / 16000-token budget.
+Produce the complete improved `harness.py` now.

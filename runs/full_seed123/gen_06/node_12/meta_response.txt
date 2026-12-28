@@ -1,0 +1,139 @@
+<hypothesis>The parent baseline picks up 78% pass rate purely from prompt-only generation with zero sandbox verification — 2 of its 4 hidden failures are FAILED_PUBLIC_AND_HIDDEN (i.e. they would be caught if we actually ran `public_tests` in the sandbox) and the remaining 2 are PASSED_PUBLIC_BUT_FAILED_HIDDEN (edge-case reasoning gaps that a minimal 'edge-case checklist' in the system prompt can nudge). Using 1 sandbox verification + 1 targeted traceback-driven repair (2 calls, 2 execs max, ~3-4k tokens total) captures the FAILED_PUBLIC_AND_HIDDEN cases (which are recoverable) while keeping token cost tiny relative to previous over-engineered 2-call plan-then-code pipelines that hurt the fitness formula (node_06 lost 0.004 fitness from extra tokens with no pass gain, and downstream variants that added sanitizers + heavy prompts dropped to 0.55-0.66). So the right move is: minimal prompt hardening + one sandbox-driven repair round, using the parent's already-proven `_extract_code` signal.</hypothesis>
+
+<changes>(1) Strengthened system prompt with an explicit general edge-case checklist (empty/zero/negative, boundary, tie-breaking, exact return type, strict errors, stdlib-only) and starter-code "keep public API" instruction. (2) Added a single sandbox `public_tests` verification pass after the first generation, followed by at most one traceback-driven repair call when the sandbox reports failure — using only 2 calls / 2 execs max and honouring all budget guards. (3) Dropped `from __future__` / AST sanitizers (which correlated with worse fitness in sibling branches).</changes>
+
+<code_python>
+"""
+Generation 6 Harness (verify-then-repair).
+
+Contract:
+    def solve(task: dict, llm, sandbox) -> str
+
+Loop:
+  1) Generate code with an edge-case-hardened system prompt.
+  2) If `public_tests` is provided and sandbox budget allows, run them once.
+  3) If they fail, make at most ONE targeted repair call feeding back
+     (error_type, stderr, stdout) and return the repaired code.
+All LLM/sandbox invocations are gated against remaining budgets.
+"""
+
+import re
+
+HARNESS_VERSION = "gen_6_verify"
+
+SYSTEM_PROMPT = (
+    "You are an exacting Python engineer. Return ONLY a single self-contained "
+    "```python``` code block implementing the required signature; no prose, no debug "
+    "prints. Prioritise correctness on edge cases: empty / zero / negative inputs, "
+    "boundary values, tie-breaking order, exact return types, strict error handling "
+    "(raise only when the spec says to), and never assume inputs are non-empty or "
+    "well-formed. Use only the Python standard library. Keep code clean and general - "
+    "do not special-case test values."
+)
+
+
+def _extract_code(text: str) -> str:
+    if not text:
+        return ""
+    blocks = []
+    in_block = False
+    buf = []
+    for ln in text.splitlines():
+        st = ln.strip()
+        if not in_block:
+            if re.match(r"^```(?:python|py)?\s*$", st, flags=re.IGNORECASE):
+                in_block = True
+                buf = []
+        else:
+            if st == "```":
+                blocks.append("\n".join(buf).strip())
+                in_block = False
+                buf = []
+            else:
+                buf.append(ln)
+    if in_block and buf:
+        blocks.append("\n".join(buf).strip())
+    return (max(blocks, key=len) if blocks else text).strip()
+
+
+def solve(task: dict, llm, sandbox) -> str:
+    prompt = task.get("prompt", "") or ""
+    starter = task.get("starter_code", "") or ""
+    tests = task.get("public_tests", "") or ""
+    entry = task.get("entry_point", "") or ""
+
+    base_user = "Problem specification:\n" + prompt
+    if starter:
+        base_user += (
+            "\n\nExisting buggy code (fix the bug while keeping the public API):\n"
+            "```python\n" + starter + "\n```"
+        )
+    if entry:
+        base_user += "\n\nRequired entry point (must be defined): " + entry
+
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": base_user},
+    ]
+
+    code = ""
+    err_log = ""
+
+    for attempt in range(2):
+        if llm.remaining_calls <= 0 or llm.remaining_tokens < 500:
+            break
+
+        if attempt == 1:
+            repair_user = (
+                "Your previous attempt failed the public tests. Repair it.\n\n"
+                "Previous code:\n```python\n" + code + "\n```\n\n"
+                "Failure output:\n" + (err_log[:1000] or "(unknown)") + "\n\n"
+                "Return the full corrected ```python``` module only (no prose). "
+                "Before answering, re-check: empty/zero/negative inputs, boundary "
+                "values, tie-breaking order, exact return types, strict error "
+                "handling, non-empty-input assumptions, time complexity."
+            )
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": repair_user},
+            ]
+            temp = 0.1
+        else:
+            temp = 0.2
+
+        cap = min(2200, max(600, llm.remaining_tokens // 3))
+        try:
+            resp = llm.generate(messages, temperature=temp, max_tokens=cap)
+        except Exception as exc:
+            err_log = "LLM error: " + str(exc)
+            break
+
+        code = _extract_code(resp)
+        if not code:
+            err_log = "Empty code returned by model."
+            continue
+
+        if not tests or sandbox.remaining_execs <= 0:
+            return code
+
+        try:
+            res = sandbox.run_code(code, test_code=tests, timeout=4.0)
+        except Exception as exc:
+            err_log = "Sandbox error: " + str(exc)
+            continue
+
+        if res.get("passed"):
+            return code
+
+        err_log = "\n".join(
+            p for p in [
+                res.get("error_type") or "",
+                res.get("stderr") or "",
+                res.get("stdout") or "",
+            ] if p
+        ).strip()
+        if res.get("timed_out"):
+            err_log = "TIMED OUT. " + err_log
+
+    return code
+</code_python>

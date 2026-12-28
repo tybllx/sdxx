@@ -1,0 +1,228 @@
+--- node_01.py
++++ node_10.py
+@@ -1,25 +1,25 @@
+-"""
+-Generation 1 Harness: sandbox-verified iterative repair + self-review hardening.
++"""Generation 2 Harness: static pre-check + adversarial edge-case test synthesis.
+ 
+ Contract:
+     def solve(task: dict, llm, sandbox) -> str
+ 
+ Strategy:
+-  1. First-shot generation with a specification-complete prompt that embeds
+-     the public tests and any buggy starter code.
+-  2. Run public_tests in sandbox. On failure, feed stderr/stdout back to the
+-     LLM and iterate (bounded by remaining calls/tokens/execs).
+-  3. After public tests pass, run one "adversarial self-review" LLM pass
+-     targeting corner cases (empty/degenerate input, ties, off-by-one,
+-     large-input efficiency, error handling). Accept the reviewed code only if
+-     it still passes public tests (or cannot be re-tested).
+-  4. Hard fallbacks: never crash on BudgetExceeded; if no code produced,
+-     return starter_code.
++  1. First-shot synthesis with a deterministic AST pre-check (syntax, entry-point
++     presence, mutable-default arguments) before any sandbox exec is spent.
++  2. Public-test verification in the sandbox; on failure feed back stdout/stderr
++     and iterate (bounded by calls/tokens/execs).
++  3. Once public tests pass, have the LLM synthesize 5-8 standalone assert-based
++     edge-case tests from the specification, execute them in the sandbox against
++     the passing solution; on failure request a repair that must satisfy BOTH the
++     public suite AND the adversarial suite before being accepted.
++  4. Tiered budget guards (calls/tokens/execs) wrap every step; safe fallback to
++     starter_code.
+ """
+ 
++import ast
+ import re
+ 
+-HARNESS_VERSION = "gen_1_verify_repair"
++HARNESS_VERSION = "gen_2_adversarial_verify"
+ 
+ 
+ def _extract_code(text, entry=None):
+@@ -66,6 +66,52 @@
+     )
+ 
+ 
++def _static_check(code, entry):
++    issues = []
++    try:
++        tree = ast.parse(code)
++    except SyntaxError as e:
++        return ["SyntaxError: " + str(e)]
++    if entry:
++        names = set()
++        for node in ast.walk(tree):
++            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
++                names.add(node.name)
++            elif isinstance(node, ast.Assign):
++                for t in node.targets:
++                    if isinstance(t, ast.Name):
++                        names.add(t.id)
++        if entry not in names:
++            issues.append("Missing entry-point definition '" + entry + "'")
++    for node in ast.walk(tree):
++        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
++            for d in list(node.args.defaults) + [x for x in node.args.kw_defaults if x]:
++                if isinstance(d, (ast.List, ast.Dict, ast.Set)):
++                    issues.append("Mutable default argument in '" + node.name + "'")
++    return issues
++
++
++def _synthesize_adv_tests(llm, prompt, code):
++    msg = [
++        {"role": "system", "content": (
++            "You are a rigorous test engineer. Given a spec and a reference implementation, "
++            "write 5-8 standalone assert-based Python tests inside ONE ```python ... ``` block. "
++            "Focus on edges the reference might get wrong: empty/degenerate input, single "
++            "element, negative/zero, duplicates, ties, boundary sizes, large-input performance, "
++            "mutable-default reuse, strict error handling. Include all needed imports. Assume "
++            "the solution is defined at module level; DO NOT redefine it. Only stdlib. "
++            "Output ONLY the test code block."
++        )},
++        {"role": "user", "content": (
++            "SPECIFICATION:\n" + prompt +
++            "\n\nREFERENCE IMPLEMENTATION:\n```python\n" + code + "\n```\n\n"
++            "Output ONLY the additional test block."
++        )},
++    ]
++    resp = _call(llm, msg, 1400, temp=0.3)
++    return _extract_code(resp or "", entry=None) or ""
++
++
+ def solve(task: dict, llm, sandbox) -> str:
+     entry = task.get("entry_point") or ""
+     prompt = task.get("prompt") or ""
+@@ -74,11 +120,10 @@
+ 
+     sys_msg = (
+         "You are an expert Python programmer. Write clean, self-contained Python code that "
+-        "satisfies the specification. Handle all corner cases: empty/degenerate inputs, "
+-        "single-element inputs, negative/zero values, duplicates, ties, boundary sizes, "
+-        "large-input efficiency, mutable defaults, and strict error handling. Use only the "
+-        "Python standard library. Return ONLY a single ```python ... ``` block containing "
+-        "the complete solution."
++        "satisfies the specification. Handle corner cases: empty/degenerate inputs, "
++        "single elements, negative/zero, duplicates, ties, boundary sizes, large-input "
++        "efficiency, mutable defaults, strict error handling. Use only the stdlib. Return "
++        "ONLY a single ```python ... ``` block with the complete solution."
+     )
+ 
+     user_msg = prompt
+@@ -103,6 +148,23 @@
+         code = _extract_code(resp, entry)
+         if not code:
+             continue
++
++        # Static pre-check: catch syntax / missing entry / mutable defaults cheaply.
++        issues = _static_check(code, entry)
++        if issues and llm.remaining_calls >= 1 and llm.remaining_tokens >= 500:
++            messages.append({"role": "assistant",
++                             "content": "```python\n" + code + "\n```"})
++            messages.append({
++                "role": "user",
++                "content": (
++                    "Static analysis flagged issues in your code:\n- "
++                    + "\n- ".join(issues) +
++                    "\n\nFix them and return the FULL corrected code in a single "
++                    "```python ... ``` block."
++                ),
++            })
++            continue
++
+         best_code = code
+ 
+         if not tests:
+@@ -115,58 +177,48 @@
+             verified = True
+             break
+ 
+-        messages.append({"role": "assistant", "content": "```python\n" + code + "\n```"})
++        messages.append({"role": "assistant",
++                         "content": "```python\n" + code + "\n```"})
+         messages.append({
+             "role": "user",
+             "content": (
+                 "This code failed the public tests. Diagnose the bug and return the FULL "
+-                "corrected code in a single ```python ... ``` block. Do not include test code.\n\n"
+-                "Failure details:\n" + _fmt_failure(res)
++                "corrected code in a single ```python ... ``` block. Do not include test "
++                "code.\n\nFailure details:\n" + _fmt_failure(res)
+             ),
+         })
+ 
+-    # Self-review hardening pass — only after public tests passed.
+-    if verified and tests and llm.remaining_calls >= 1 and llm.remaining_tokens >= 1800:
+-        review_msg = (
+-            "Critically review the solution below for the task. Check: empty/degenerate input, "
+-            "single element, negative/zero, duplicates, tie-breaking, boundary sizes, large-input "
+-            "efficiency, mutable defaults, off-by-one errors, state isolation, strict error "
+-            "handling. If you find issues, fix them while preserving all working behavior. "
+-            "Return ONLY a single ```python ... ``` block with the final solution "
+-            "(unchanged if no issues found).\n\n"
+-            "TASK:\n" + prompt + "\n\nSOLUTION:\n```python\n" + best_code + "\n```"
+-        )
+-        m3 = [
+-            {"role": "system", "content": (
+-                "You are a rigorous code reviewer. Return ONLY a single ```python ... ``` block."
+-            )},
+-            {"role": "user", "content": review_msg},
+-        ]
+-        resp3 = _call(llm, m3, 2000, temp=0.1)
+-        code3 = _extract_code(resp3 or "", entry)
+-        if code3 and code3 != best_code:
+-            res3 = _run(sandbox, code3, tests)
+-            if res3 is None:
+-                # cannot verify -> conservatively keep original passing code
+-                pass
+-            elif res3.get("passed"):
+-                best_code = code3
+-            elif llm.remaining_calls >= 1 and llm.remaining_tokens >= 1200:
+-                m4 = m3 + [
+-                    {"role": "assistant", "content": "```python\n" + code3 + "\n```"},
+-                    {"role": "user", "content": (
+-                        "Your reviewed code broke the public tests. Fix it and return the "
+-                        "corrected full code in a single ```python ... ``` block.\n\n"
+-                        + _fmt_failure(res3)
+-                    )},
+-                ]
+-                resp4 = _call(llm, m4, 1800)
+-                code4 = _extract_code(resp4 or "", entry)
+-                if code4:
+-                    # Only accept if it passes; else keep the original verified code.
+-                    res4 = _run(sandbox, code4, tests)
+-                    if res4 is None or res4.get("passed"):
+-                        best_code = code4
++    # Adversarial edge-case test synthesis + verification (only after public pass).
++    if verified and tests and best_code:
++        if (llm.remaining_calls >= 2 and llm.remaining_tokens >= 2500
++                and sandbox.remaining_execs >= 2):
++            adv_tests = _synthesize_adv_tests(llm, prompt, best_code)
++            if adv_tests:
++                combined = tests + "\n\n# --- adversarial edge-case tests ---\n" + adv_tests
++                res_adv = _run(sandbox, best_code, combined)
++                if res_adv is not None and not res_adv.get("passed"):
++                    # Need a repair that satisfies BOTH suites.
++                    repair_msgs = [
++                        {"role": "system", "content": (
++                            "You are an expert Python debugger. Return ONLY a single "
++                            "```python ... ``` block with the complete corrected solution."
++                        )},
++                        {"role": "user", "content": (
++                            "The solution passes the public tests but fails additional "
++                            "edge-case tests that probe corner cases from the spec. Fix "
++                            "the solution so it satisfies BOTH the public tests AND the "
++                            "edge-case tests.\n\nSPECIFICATION:\n" + prompt +
++                            "\n\nCURRENT SOLUTION:\n```python\n" + best_code + "\n```\n\n"
++                            "FAILURE DETAILS:\n" + _fmt_failure(res_adv)
++                        )},
++                    ]
++                    resp_fix = _call(llm, repair_msgs, 2000, temp=0.15)
++                    fixed = _extract_code(resp_fix or "", entry)
++                    if fixed:
++                        res_fix = _run(sandbox, fixed, combined)
++                        if res_fix is not None and res_fix.get("passed"):
++                            best_code = fixed
++                        # else: keep original passing code (conservative)
+ 
+     if not best_code:
+         best_code = starter

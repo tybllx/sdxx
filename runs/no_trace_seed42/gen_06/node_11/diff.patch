@@ -1,0 +1,158 @@
+--- node_10.py
++++ node_11.py
+@@ -1,4 +1,4 @@
+-"""Generation 2 Harness: static pre-check + adversarial edge-case test synthesis.
++"""Gen-3 Harness: static pre-check + spec + differential-oracle verification.
+ 
+ Contract:
+     def solve(task: dict, llm, sandbox) -> str
+@@ -8,18 +8,22 @@
+      presence, mutable-default arguments) before any sandbox exec is spent.
+   2. Public-test verification in the sandbox; on failure feed back stdout/stderr
+      and iterate (bounded by calls/tokens/execs).
+-  3. Once public tests pass, have the LLM synthesize 5-8 standalone assert-based
+-     edge-case tests from the specification, execute them in the sandbox against
+-     the passing solution; on failure request a repair that must satisfy BOTH the
+-     public suite AND the adversarial suite before being accepted.
++  3. Once public tests pass, ask the LLM to synthesize a VERIFICATION BLOCK
++     containing:
++       - PART 1: spec-driven edge-case assert tests
++       - PART 2: an independent `_naive_<entry>` reference implementation
++       - PART 3: differential tests comparing candidate vs. naive on small/edge
++                 inputs (catches logical bugs that assertion-only tests miss).
++     Run the block against the passing solution; on failure request ONE repair
++     that must satisfy public tests AND the verification block.
+   4. Tiered budget guards (calls/tokens/execs) wrap every step; safe fallback to
+-     starter_code.
++     starter_code if nothing else produced valid code.
+ """
+ 
+ import ast
+ import re
+ 
+-HARNESS_VERSION = "gen_2_adversarial_verify"
++HARNESS_VERSION = "gen_3_differential_oracle"
+ 
+ 
+ def _extract_code(text, entry=None):
+@@ -91,24 +95,37 @@
+     return issues
+ 
+ 
+-def _synthesize_adv_tests(llm, prompt, code):
++def _synthesize_verify_block(llm, prompt, code, entry):
++    """Return a single python block: edge asserts + naive reference + diff tests."""
+     msg = [
+         {"role": "system", "content": (
+-            "You are a rigorous test engineer. Given a spec and a reference implementation, "
+-            "write 5-8 standalone assert-based Python tests inside ONE ```python ... ``` block. "
+-            "Focus on edges the reference might get wrong: empty/degenerate input, single "
+-            "element, negative/zero, duplicates, ties, boundary sizes, large-input performance, "
+-            "mutable-default reuse, strict error handling. Include all needed imports. Assume "
+-            "the solution is defined at module level; DO NOT redefine it. Only stdlib. "
+-            "Output ONLY the test code block."
++            "You are a rigorous verification engineer. Given a specification and a "
++            "candidate solution, output ONE ```python ... ``` block with these PARTS:\n"
++            "PART 1 (EDGE ASSERTS): 4-6 assert-based tests covering empty/degenerate "
++            "inputs, single element, negative/zero, duplicates, ties, boundary sizes.\n"
++            "PART 2 (NAIVE ORACLE): Define an independent, straightforward naive "
++            "implementation named `_naive_ref` that is obviously correct for small "
++            "inputs (O(n^2) or brute force is fine). It must have the SAME signature "
++            "as the candidate entry point.\n"
++            "PART 3 (DIFFERENTIAL): Loop over 10-20 small/edge inputs (deterministic, "
++            "no randomness). For each, call the candidate entry point and `_naive_ref`, "
++            "and assert equal results (use a small tolerance for floats: abs(a-b) < 1e-6). "
++            "Handle functions whose inputs are lists/dicts/ints/strings by generating "
++            "small instances (sizes 0..4). Wrap each differential case in try/except "
++            "and re-raise AssertionError with the failing input for clarity.\n"
++            "RULES: Only stdlib. Assume candidate is defined at module level; DO NOT "
++            "redefine the candidate entry point. If the entry point raises on invalid "
++            "input per spec, both candidate and naive should be checked consistently. "
++            "Output ONLY the code block, no prose."
+         )},
+         {"role": "user", "content": (
+             "SPECIFICATION:\n" + prompt +
+-            "\n\nREFERENCE IMPLEMENTATION:\n```python\n" + code + "\n```\n\n"
+-            "Output ONLY the additional test block."
++            "\n\nCANDIDATE ENTRY POINT: " + (entry or "solve") +
++            "\n\nCANDIDATE IMPLEMENTATION:\n```python\n" + code + "\n```\n\n"
++            "Output ONLY the verification code block."
+         )},
+     ]
+-    resp = _call(llm, msg, 1400, temp=0.3)
++    resp = _call(llm, msg, 1600, temp=0.2)
+     return _extract_code(resp or "", entry=None) or ""
+ 
+ 
+@@ -119,11 +136,11 @@
+     starter = task.get("starter_code") or ""
+ 
+     sys_msg = (
+-        "You are an expert Python programmer. Write clean, self-contained Python code that "
+-        "satisfies the specification. Handle corner cases: empty/degenerate inputs, "
++        "You are an expert Python programmer. Write clean, self-contained Python code "
++        "that satisfies the specification. Handle corner cases: empty/degenerate inputs, "
+         "single elements, negative/zero, duplicates, ties, boundary sizes, large-input "
+-        "efficiency, mutable defaults, strict error handling. Use only the stdlib. Return "
+-        "ONLY a single ```python ... ``` block with the complete solution."
++        "efficiency, mutable defaults, strict error handling. Use only the stdlib. "
++        "Return ONLY a single ```python ... ``` block with the complete solution."
+     )
+ 
+     user_msg = prompt
+@@ -141,6 +158,7 @@
+     verified = False
+     max_attempts = 4
+ 
++    # Phase 1: generate + verify against public tests.
+     for _ in range(max_attempts):
+         resp = _call(llm, messages, 2400)
+         if resp is None:
+@@ -149,7 +167,6 @@
+         if not code:
+             continue
+ 
+-        # Static pre-check: catch syntax / missing entry / mutable defaults cheaply.
+         issues = _static_check(code, entry)
+         if issues and llm.remaining_calls >= 1 and llm.remaining_tokens >= 500:
+             messages.append({"role": "assistant",
+@@ -188,16 +205,19 @@
+             ),
+         })
+ 
+-    # Adversarial edge-case test synthesis + verification (only after public pass).
++    # Phase 2: differential-oracle verification (only after public pass).
+     if verified and tests and best_code:
+         if (llm.remaining_calls >= 2 and llm.remaining_tokens >= 2500
+                 and sandbox.remaining_execs >= 2):
+-            adv_tests = _synthesize_adv_tests(llm, prompt, best_code)
+-            if adv_tests:
+-                combined = tests + "\n\n# --- adversarial edge-case tests ---\n" + adv_tests
++            vblock = _synthesize_verify_block(llm, prompt, best_code, entry)
++            if vblock:
++                combined = (
++                    tests
++                    + "\n\n# --- differential-oracle verification block ---\n"
++                    + vblock
++                )
+                 res_adv = _run(sandbox, best_code, combined)
+                 if res_adv is not None and not res_adv.get("passed"):
+-                    # Need a repair that satisfies BOTH suites.
+                     repair_msgs = [
+                         {"role": "system", "content": (
+                             "You are an expert Python debugger. Return ONLY a single "
+@@ -205,9 +225,11 @@
+                         )},
+                         {"role": "user", "content": (
+                             "The solution passes the public tests but fails additional "
+-                            "edge-case tests that probe corner cases from the spec. Fix "
+-                            "the solution so it satisfies BOTH the public tests AND the "
+-                            "edge-case tests.\n\nSPECIFICATION:\n" + prompt +
++                            "edge-case and differential-oracle checks that compare it "
++                            "against a naive reference implementation. Diagnose the "
++                            "logical bug and fix the solution so it satisfies BOTH the "
++                            "public tests AND the differential checks.\n\nSPECIFICATION:\n"
++                            + prompt +
+                             "\n\nCURRENT SOLUTION:\n```python\n" + best_code + "\n```\n\n"
+                             "FAILURE DETAILS:\n" + _fmt_failure(res_adv)
+                         )},

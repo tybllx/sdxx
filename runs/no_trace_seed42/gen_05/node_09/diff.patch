@@ -1,0 +1,122 @@
+--- node_02.py
++++ node_09.py
+@@ -1,6 +1,6 @@
+ import re
+ 
+-HARNESS_VERSION = "gen_2_adv_edge_tests"
++HARNESS_VERSION = "gen_3_edge_verify_v2"
+ 
+ _SYS = (
+     "You are an expert Python programmer. Write clean, self-contained Python code that "
+@@ -132,22 +132,29 @@
+             break
+         last_res = res
+ 
+-    # Phase B: adversarial edge-case test synthesis + verification + repair
+-    if (
+-        verified and best
+-        and _rem_calls(llm) >= 1
+-        and _rem_tokens(llm) >= 1200
+-        and _rem_execs(sandbox) >= 1
+-    ):
++    # Phase B: adversarial edge-case synthesis rounds (up to 2, rotated focus)
++    for round_idx in range(2):
++        if not best:
++            break
++        if _rem_calls(llm) < 2 or _rem_tokens(llm) < 1500 or _rem_execs(sandbox) < 2:
++            break
++        if round_idx == 0:
++            focus = (
++                "empty/degenerate input, single element, duplicates/ties, negative/zero "
++                "values, boundary sizes, and error handling if the spec requires it"
++            )
++        else:
++            focus = (
++                "large-input complexity sanity, state isolation across repeated calls, "
++                "exact return types, and deterministic tie-breaking"
++            )
+         adv_user = (
+             "Write a SHORT Python test script (10-30 lines). Execute the assertions at "
+             "module top level (no pytest). Import only from the standard library. The "
+             "script is concatenated AFTER the solution, so the entry function is already "
+-            "in scope — do NOT redefine it. Focus on EDGE CASES: empty/degenerate input, "
+-            "single element, duplicates, ties, negative/zero values, boundary sizes, and "
+-            "error handling if the spec requires it. Return ONLY a single ```python ... ``` "
+-            "block containing the assertions.\n\n"
+-            "TASK SPEC:\n" + prompt +
++            "in scope — do NOT redefine it. Focus on ADVERSARIAL CASES: " + focus +
++            ". Return ONLY a single ```python ... ``` block containing the assertions."
++            "\n\nTASK SPEC:\n" + prompt +
+             "\n\nCANDIDATE SOLUTION:\n```python\n" + best + "\n```"
+         )
+         resp_adv = _call(
+@@ -159,34 +166,41 @@
+             800, temp=0.3,
+         )
+         adv_tests = _extract_code(resp_adv or "", entry)
+-        if adv_tests:
+-            ares = _run(sandbox, best, adv_tests)
+-            if ares and not ares.get("passed"):
+-                if _rem_calls(llm) >= 1 and _rem_tokens(llm) >= 1500:
+-                    fix_user = (
+-                        "This solution passes the public tests but FAILS the additional "
+-                        "edge-case tests below. Fix the solution so ALL tests (public + "
+-                        "edge-case) pass. Keep the same entry function. Return ONLY the "
+-                        "full corrected code in a single ```python ... ``` block.\n\n"
+-                        "TASK SPEC:\n" + prompt +
+-                        "\n\nCURRENT SOLUTION:\n```python\n" + best + "\n```" +
+-                        "\n\nPUBLIC TESTS:\n```python\n" + tests + "\n```" +
+-                        "\n\nEDGE-CASE TESTS:\n```python\n" + adv_tests + "\n```" +
+-                        "\n\nFAILURE:\n" + _fmt_failure(ares)
+-                    )
+-                    resp_fix = _call(
+-                        llm,
+-                        [{"role": "system", "content": _SYS},
+-                         {"role": "user", "content": fix_user}],
+-                        2400, temp=0.2,
+-                    )
+-                    cand = _extract_code(resp_fix or "", entry)
+-                    if cand and cand != best:
+-                        pr = _run(sandbox, cand, tests)
+-                        if pr and pr.get("passed"):
+-                            ar = _run(sandbox, cand, adv_tests)
+-                            if ar and ar.get("passed"):
+-                                best = cand
++        if not adv_tests:
++            continue
++        ares = _run(sandbox, best, adv_tests)
++        if ares is None:
++            break
++        if ares.get("passed"):
++            continue
++        if _rem_calls(llm) < 1 or _rem_tokens(llm) < 1500:
++            break
++        fix_user = (
++            "This solution passes the public tests but FAILS the additional "
++            "edge-case tests below. Fix the solution so ALL tests (public + "
++            "edge-case) pass. Keep the same entry function. Return ONLY the full "
++            "corrected code in a single ```python ... ``` block.\n\n"
++            "TASK SPEC:\n" + prompt +
++            "\n\nCURRENT SOLUTION:\n```python\n" + best + "\n```" +
++            ("\n\nPUBLIC TESTS:\n```python\n" + tests + "\n```" if tests else "") +
++            "\n\nEDGE-CASE TESTS:\n```python\n" + adv_tests + "\n```" +
++            "\n\nFAILURE:\n" + _fmt_failure(ares)
++        )
++        resp_fix = _call(
++            llm,
++            [{"role": "system", "content": _SYS},
++             {"role": "user", "content": fix_user}],
++            2400, temp=0.2,
++        )
++        cand = _extract_code(resp_fix or "", entry)
++        if cand and cand != best:
++            if tests:
++                pr = _run(sandbox, cand, tests)
++                if not (pr and pr.get("passed")):
++                    continue
++            ar = _run(sandbox, cand, adv_tests)
++            if ar and ar.get("passed"):
++                best = cand
+ 
+     if not best:
+         best = starter

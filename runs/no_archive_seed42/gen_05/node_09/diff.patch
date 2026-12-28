@@ -1,0 +1,353 @@
+--- node_07.py
++++ node_09.py
+@@ -1,5 +1,5 @@
+ """
+-Gen-4 Harness: baseline + AST-validated repair loop + structured two-stage hardening.
++Gen-5 Harness: baseline + AST-checked repair + edge-assert-verified hardening.
+ 
+ Contract:
+     def solve(task: dict, llm, sandbox) -> str
+@@ -8,13 +8,16 @@
+ import ast
+ import re
+ 
+-HARNESS_VERSION = "gen_4_structured_harden"
++HARNESS_VERSION = "gen_5_edge_assert_loop"
+ 
+ 
+ _SYS = (
+     "You are an expert Python programmer. Return ONLY valid, concise, self-contained "
+     "Python code inside a single ```python ... ``` block that satisfies the specification. "
+     "Do not include explanation or extra prose."
++)
++_SYS_REVIEW = (
++    "You are a meticulous code reviewer writing minimal executable assertion checks."
+ )
+ 
+ 
+@@ -43,9 +46,11 @@
+ 
+ def _has_budget(llm, min_tokens=600):
+     try:
+-        if llm.remaining_calls is None or llm.remaining_calls < 1:
++        rc = llm.remaining_calls
++        if rc is not None and rc < 1:
+             return False
+-        if llm.remaining_tokens is None or llm.remaining_tokens < min_tokens:
++        rt = llm.remaining_tokens
++        if rt is not None and rt < min_tokens:
+             return False
+         return True
+     except Exception:
+@@ -56,7 +61,11 @@
+     if not _has_budget(llm, min_tokens=500):
+         return None
+     try:
+-        mt = max(400, min(max_tokens, int(llm.remaining_tokens) - 200))
++        rt = llm.remaining_tokens
++        if rt is None:
++            mt = max_tokens
++        else:
++            mt = max(400, min(max_tokens, int(rt) - 200))
+         return llm.generate(messages, temperature=temperature, max_tokens=mt)
+     except Exception:
+         return None
+@@ -66,7 +75,8 @@
+     if not code or not tests:
+         return None
+     try:
+-        if sandbox.remaining_execs is not None and sandbox.remaining_execs < 1:
++        re_ = sandbox.remaining_execs
++        if re_ is not None and re_ < 1:
+             return None
+     except Exception:
+         pass
+@@ -77,7 +87,6 @@
+ 
+ 
+ def _defined_names(code):
+-    """Top-level defs/assigns in code, or None if code fails to parse."""
+     try:
+         tree = ast.parse(code)
+     except Exception:
+@@ -98,15 +107,14 @@
+ _BUILTINS = {
+     "print", "len", "range", "list", "dict", "set", "tuple", "int", "str", "float",
+     "bool", "sorted", "sum", "min", "max", "abs", "all", "any", "enumerate", "zip",
+-    "map", "filter", "isinstance", "type", "round", "open", "repr", "hash", "iter",
+-    "next", "setattr", "hasattr", "callable", "reversed", "slice", "bytes",
+-    "bytearray", "AssertionError", "Exception", "ValueError", "TypeError",
+-    "KeyError", "IndexError", "StopIteration",
++    "map", "filter", "isinstance", "type", "round", "repr", "hash", "iter", "next",
++    "setattr", "hasattr", "callable", "reversed", "slice", "bytes", "bytearray",
++    "AssertionError", "Exception", "ValueError", "TypeError", "KeyError",
++    "IndexError", "StopIteration", "True", "False", "None",
+ }
+ 
+ 
+ def _required_names(tests):
+-    """Names invoked as top-level calls in test code (best-effort API discovery)."""
+     try:
+         tree = ast.parse(tests)
+     except Exception:
+@@ -153,68 +161,44 @@
+ 
+ 
+ def _name_check(code, req_names):
+-    """Return (ok, hint). Hint is a message about missing / unparseable symbols."""
+     defined = _defined_names(code)
+     if defined is None:
+-        return False, "Your code failed to parse as valid Python. Ensure it is a complete, syntactically valid module."
++        return False, "Your code failed to parse as valid Python."
+     if not req_names:
+         return True, ""
+     missing = req_names - defined
+     if missing:
+         return False, (
+-            "The visible tests call these top-level names but your code does not define them: "
++            "Visible tests call these top-level names but your code does not define them: "
+             + ", ".join(sorted(missing))
+             + ". Define them with the exact spelling used in the tests."
+         )
+     return True, ""
+ 
+ 
+-def _harden_structured(llm, prompt, code, tests):
+-    """Two-stage: enumerate subtle edge cases -> re-implement. Returns new code or None."""
+-    # Stage A: enumerate edge cases
+-    enum_user = (
+-        prompt
+-        + "\n\nA working solution that already passes the visible tests:\n```python\n"
+-        + code
+-        + "\n```"
+-        + "\n\nStage 1 (analysis): Carefully re-read the specification and list the 5 most "
+-        "likely HIDDEN-TEST corner cases that the current solution may still mishandle. "
+-        "Consider: empty/degenerate inputs, boundary values (0, negative, max), tie-breaking "
+-        "and deterministic ordering, whitespace/quote preservation in parsers, normalization "
+-        "of keys/paths, state isolation across repeated calls, strict vs lenient error "
+-        "handling, and large-input time complexity. For each case give the concrete input "
+-        "and the exact expected output. Respond with a short numbered list (no code)."
+-    )
+-    edge = _safe_gen(
+-        llm,
+-        [{"role": "system", "content": "You are a meticulous code reviewer."},
+-         {"role": "user", "content": enum_user}],
+-        max_tokens=700,
+-        temperature=0.3,
+-    )
+-    # Stage B: re-implement against enumerated cases
+-    cases_block = (edge or "").strip()
+-    recode_user = (
+-        prompt
+-        + "\n\nVisible tests:\n```python\n" + tests + "\n```"
+-        + "\n\nCurrent solution:\n```python\n" + code + "\n```"
+-    )
+-    if cases_block:
+-        recode_user += (
+-            "\n\nEdge cases to guard against (from prior analysis):\n" + cases_block
+-        )
+-    recode_user += (
+-        "\n\nProduce a COMPLETE, self-contained improved solution that passes the visible "
+-        "tests AND handles the above edge cases. Keep the same public function/class names. "
+-        "Return ONLY the code in a ```python``` block."
+-    )
+-    resp = _safe_gen(
+-        llm,
+-        [{"role": "system", "content": _SYS}, {"role": "user", "content": recode_user}],
+-        max_tokens=2400,
+-        temperature=0.15,
+-    )
+-    return _extract_code(resp) if resp else None
++def _extract_asserts(text, req_names):
++    """Extract only `assert ...` statements from the reviewer's response."""
++    if not text:
++        return ""
++    body = _extract_code(text) if "```" in text else text
++    out = []
++    for raw in body.splitlines():
++        s = raw.strip()
++        if not s:
++            continue
++        if s.startswith("#"):
++            continue
++        if s.startswith("assert ") or s.startswith("assert("):
++            out.append(s)
++    if not out:
++        return ""
++    asserts_src = "\n".join(out)
++    # Best-effort guard: must be syntactically valid.
++    try:
++        ast.parse(asserts_src)
++    except Exception:
++        return ""
++    return asserts_src
+ 
+ 
+ def solve(task, llm, sandbox):
+@@ -233,18 +217,15 @@
+         temperature=0.2,
+     )
+     code = _extract_code(resp) if resp else ""
+-
+     if not code:
+         return code
+-
+-    # If no tests, we cannot verify; do one best-effort API check only.
+     if not public_tests:
+         return code
+ 
+     res = _safe_run(sandbox, code, public_tests)
+     passed = bool(res.get("passed")) if res else None
+ 
+-    # --- Repair loop (verify after every repair; up to 2 attempts) ---
++    # --- Repair loop ---
+     if passed is False:
+         last_err = _summarize_err(
+             (res.get("stderr") or res.get("stdout") or "") if res else ""
+@@ -261,9 +242,9 @@
+                 + "```\n" + last_err + "\n```\n\n"
+                 + "Previous code:\n```python\n" + code + "\n```"
+                 + name_note
+-                + "\n\nFix the bug(s) and related edge cases (empty inputs, ties, "
+-                "whitespace, boundary values). Return a COMPLETE corrected solution "
+-                "in a ```python``` block, keeping the exact public names used by the tests."
++                + "\n\nFix the bug(s) and related edge cases. Return a COMPLETE "
++                "corrected solution in a ```python``` block, keeping the exact "
++                "public names used by the tests."
+             )
+             r2 = _safe_gen(
+                 llm,
+@@ -275,32 +256,112 @@
+             cand = _extract_code(r2) if r2 else ""
+             if not cand:
+                 break
+-            ok2, _ = _name_check(cand, req_names)
+-            if not ok2:
+-                # Keep the candidate only if we can't improve; continue trying.
+-                code = cand
+-                last_err = "Symbol/parse check still failing: " + hint
+-                continue
+             res2 = _safe_run(sandbox, cand, public_tests)
+             if res2 and res2.get("passed"):
+                 code = cand
+                 passed = True
+                 break
+-            else:
+-                code = cand
+-                last_err = _summarize_err(
+-                    (res2.get("stderr") or res2.get("stdout") or "") if res2 else last_err
+-                )
+-
+-    # --- Hardening pass (only if base now passes visible tests) ---
++            code = cand
++            last_err = _summarize_err(
++                (res2.get("stderr") or res2.get("stdout") or "") if res2 else last_err
++            )
++
++    # --- Edge-assert-verified hardening (only after visible tests pass) ---
+     if passed is True and _has_budget(llm, min_tokens=1400):
+-        # Ensure we can afford the two-stage prompt; keep margin for safety.
+-        hard_code = _harden_structured(llm, prompt, code, public_tests)
+-        if hard_code and hard_code != code:
+-            ok_h, _ = _name_check(hard_code, req_names)
+-            if ok_h:
+-                res_h = _safe_run(sandbox, hard_code, public_tests)
+-                if res_h and res_h.get("passed"):
+-                    code = hard_code
++        enum_user = (
++            prompt
++            + "\n\nA working solution that already passes the visible tests:\n```python\n"
++            + code
++            + "\n```\n\nWrite 6-10 minimal executable `assert` statements that probe "
++            "HIDDEN-TEST corner cases the current solution likely mishandles: empty/"
++            "degenerate inputs, boundary values (0, negative, max), tie-breaking and "
++            "deterministic ordering, whitespace/quote preservation in parsers, state "
++            "isolation across repeated calls, strict-vs-lenient error handling. "
++            "Output ONLY the assert statements (no function definitions, no prose, no "
++            "code fences needed). Use exact public names and the specification's "
++            "expected outputs."
++        )
++        edge_resp = _safe_gen(
++            llm,
++            [{"role": "system", "content": _SYS_REVIEW},
++             {"role": "user", "content": enum_user}],
++            max_tokens=700,
++            temperature=0.3,
++        )
++        edge_asserts = _extract_asserts(edge_resp, req_names)
++
++        # Stage B: reimplement informed by the enumerated edge asserts.
++        recode_user = (
++            prompt
++            + "\n\nVisible tests:\n```python\n" + public_tests + "\n```"
++            + "\n\nCurrent solution:\n```python\n" + code + "\n```"
++        )
++        if edge_asserts:
++            recode_user += (
++                "\n\nThese hidden-edge assertions MUST also pass:\n```python\n"
++                + edge_asserts + "\n```"
++            )
++        recode_user += (
++            "\n\nProduce a COMPLETE, self-contained improved solution that passes "
++            "the visible tests AND the hidden-edge assertions. Keep the same public "
++            "function/class names. Return ONLY the code in a ```python``` block."
++        )
++        r3 = _safe_gen(
++            llm,
++            [{"role": "system", "content": _SYS},
++             {"role": "user", "content": recode_user}],
++            max_tokens=2400,
++            temperature=0.15,
++        )
++        hard = _extract_code(r3) if r3 else ""
++
++        if hard and hard != code:
++            res_h = _safe_run(sandbox, hard, public_tests)
++            pub_ok_h = res_h and res_h.get("passed")
++            if pub_ok_h:
++                edge_ok = True
++                edge_err = ""
++                if edge_asserts:
++                    re_h = _safe_run(sandbox, hard, edge_asserts)
++                    edge_ok = bool(re_h and re_h.get("passed"))
++                    if not edge_ok:
++                        edge_err = _summarize_err(
++                            (re_h.get("stderr") or re_h.get("stdout") or "")
++                            if re_h else ""
++                        )
++                if edge_ok:
++                    code = hard
++                elif edge_err and _has_budget(llm, min_tokens=600):
++                    fix_user = (
++                        prompt
++                        + "\n\nVisible tests:\n```python\n" + public_tests + "\n```"
++                        + "\n\nCandidate solution:\n```python\n" + hard + "\n```"
++                        + "\n\nIts output FAILED these hidden-edge assertions:\n"
++                        + "```\n" + edge_err + "\n```\n\n"
++                        + "Edge assertions:\n```python\n" + edge_asserts + "\n```"
++                        + "\n\nRepair the candidate so it passes BOTH the visible "
++                        "tests AND the hidden-edge assertions. Return a COMPLETE "
++                        "corrected solution in a ```python``` block, keeping the "
++                        "same public names."
++                    )
++                    r4 = _safe_gen(
++                        llm,
++                        [{"role": "system", "content": _SYS},
++                         {"role": "user", "content": fix_user}],
++                        max_tokens=2400,
++                        temperature=0.15,
++                    )
++                    fixed = _extract_code(r4) if r4 else ""
++                    if fixed and fixed != hard:
++                        rf = _safe_run(sandbox, fixed, public_tests)
++                        if rf and rf.get("passed"):
++                            # Accept the repaired candidate only if it also
++                            # passes (or improves on) the edge assertions.
++                            if not edge_asserts:
++                                code = fixed
++                            else:
++                                re_f = _safe_run(sandbox, fixed, edge_asserts)
++                                if re_f and re_f.get("passed"):
++                                    code = fixed
+ 
+     return code

@@ -1,0 +1,244 @@
+--- node_07.py
++++ node_08.py
+@@ -1,7 +1,7 @@
+ """
+-Generation 4.1 Harness — module-level static verification, future-import
+-sanitization, categorized repair with fresh-restart fallback, budget-gated
+-hardening.
++Generation 5 Harness — adversarial hidden-style test synthesis after
++public-test success, static AST pre-check, categorized repair, fresh-restart
++fallback, budget-gated hardening.
+ 
+ Contract:
+     def solve(task: dict, llm, sandbox) -> str
+@@ -23,7 +23,7 @@
+ import ast
+ import re
+ 
+-HARNESS_VERSION = "gen_4_1_toplevel_static_futurefix"
++HARNESS_VERSION = "gen_5_adversarial_test_synthesis"
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -65,12 +65,8 @@
+     # would push a `from __future__` directive off line 1 and cause a
+     # "must occur at the beginning of the file" SyntaxError.
+     lines = code.splitlines()
+-    filtered = []
+-    for ln in lines:
+-        s = ln.strip()
+-        if s.startswith("from __future__ import") or s.startswith("from __future__"):
+-            continue
+-        filtered.append(ln)
++    filtered = [ln for ln in lines
++                if not ln.strip().startswith("from __future__")]
+     code = "\n".join(filtered)
+     return code.strip()
+ 
+@@ -83,12 +79,7 @@
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Static AST pre-check — enforces entry point at MODULE scope.
+-#
+-# Walks control-flow blocks (If/Try/With/For/While) so conditional or
+-# guarded definitions still count, but deliberately does NOT descend into
+-# FunctionDef/AsyncFunctionDef/ClassDef bodies (which would mask a nested
+-# definition that isn't actually reachable at module level).
++# Static AST pre-check — entry point must be at module scope.
+ # ---------------------------------------------------------------------------
+ 
+ def _iter_module_scope(nodes):
+@@ -99,7 +90,6 @@
+         node = stack.pop()
+         yield node
+         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+-            # Do NOT descend; only the outer name matters at module scope.
+             continue
+         for child in ast.iter_child_nodes(node):
+             stack.append(child)
+@@ -141,9 +131,9 @@
+ 
+     if not found:
+         return False, (
+-            "Entry point '%s' is not defined at module (top) level. Name errors "
+-            "often indicate it was nested inside another function or class, or "
+-            "misspelled." % entry_point
++            "Entry point '%s' is not defined at module (top) level. It may be "
++            "nested inside another function or class, or misspelled."
++            % entry_point
+         )
+     return True, ""
+ 
+@@ -315,6 +305,69 @@
+     return _sanitize_code(_extract_code(resp))
+ 
+ 
++def _synthesize_adversarial_tests(task, llm, current_code: str,
++                                  max_tokens: int = 1200) -> str:
++    """Ask the model to author additional hidden-style tests that probe edge
++    cases and large-input performance. Returns a Python script that will be
++    executed with the target solution in the sandbox."""
++    entry_point = task.get("entry_point") or "the entry-point function"
++    prompt = task.get("prompt") or ""
++    messages = [
++        {
++            "role": "system",
++            "content": (
++                "You are a test engineer writing ADVERSARIAL hidden-style tests for "
++                "a Python function. Emit a self-contained Python test script (no "
++                "imports needed beyond stdlib) that ONLY contains `assert`-style "
++                "checks. The script will be executed AFTER the solution module is "
++                "loaded, so you may call the entry point directly by name (do NOT "
++                "redefine it). Emit tests deterministically — no randomness, no "
++                "printing answers. Return ONLY the test code in a single "
++                "```python ... ``` block."
++            ),
++        },
++        {
++            "role": "user",
++            "content": (
++                "Entry point: " + entry_point + "\n\n"
++                "Specification:\n" + prompt + "\n\n"
++                "Candidate solution (currently passing visible tests):\n"
++                "```python\n" + current_code + "\n```\n\n"
++                "Write 5-10 additional asserts that a strict hidden suite would "
++                "likely include. Focus on: empty inputs, single-element inputs, "
++                "duplicates, ties, negative and zero values, boundary values, "
++                "tie-breaking rules, and one moderately large input to catch "
++                "quadratic blowups (keep it under ~2000 elements so it still runs "
++                "fast). Do NOT emit code that redefines the entry point."
++            ),
++        },
++    ]
++    resp = llm.generate(messages, temperature=0.35, max_tokens=max_tokens)
++    return _sanitize_code(_extract_code(resp))
++
++
++def _looks_like_tests(adv: str, entry_point: str, current_code: str) -> bool:
++    """Sanity check that the synthesized script parses and isn't just a copy
++    of the solution (which would redefine the entry point)."""
++    if not adv or not adv.strip():
++        return False
++    if adv.strip() == current_code.strip():
++        return False
++    try:
++        tree = ast.parse(adv)
++    except Exception:
++        return False
++    # Reject if the adversarial script redefines the entry point at module level.
++    if entry_point:
++        for node in _iter_module_scope(tree.body):
++            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and \
++                    node.name == entry_point:
++                return False
++    # Require at least one assert somewhere in the test file.
++    has_assert = any(isinstance(n, ast.Assert) for n in ast.walk(tree))
++    return has_assert
++
++
+ # ---------------------------------------------------------------------------
+ # Entry point
+ # ---------------------------------------------------------------------------
+@@ -330,7 +383,6 @@
+     failure_summary = ""
+     fail_streak = 0
+ 
+-    # Absolute ceilings to stay well within 6 calls / 16000 tokens / 12 execs.
+     for attempt in range(6):
+         if llm.remaining_calls <= 0:
+             break
+@@ -350,7 +402,7 @@
+                 max_tokens=min(2600, remaining_tok - 400),
+                 temperature=0.5,
+             )
+-            fail_streak = 0  # reset so we resume iterative repair after restart
++            fail_streak = 0
+         else:
+             temperature = 0.2 if attempt == 0 else 0.35
+             code = _attempt_generate(
+@@ -403,7 +455,72 @@
+         if result.get("passed"):
+             best_passing = code
+ 
+-            # Budget-gated hardening pass targeting the public->hidden gap.
++            # --- Adversarial hidden-style test synthesis ---------------------
++            # Only run when we still have comfortable budget; this is the
++            # primary mechanism for closing the public -> hidden gap.
++            if (llm.remaining_calls >= 2
++                    and llm.remaining_tokens >= 3200
++                    and sandbox.remaining_execs >= 1):
++                adv = _synthesize_adversarial_tests(
++                    task, llm, best_passing,
++                    max_tokens=min(1400, llm.remaining_tokens - 400),
++                )
++                if _looks_like_tests(adv, entry_point, best_passing):
++                    try:
++                        r_adv = sandbox.run_code(
++                            best_passing, test_code=adv, timeout=4.5
++                        )
++                    except Exception:
++                        r_adv = None
++                    if r_adv is not None and not r_adv.get("passed"):
++                        # Repair using the adversarial failure as the diagnosis.
++                        _, hint = _diagnose(r_adv)
++                        diag = (r_adv.get("stderr")
++                                or r_adv.get("stdout") or "")
++                        adv_fb = (
++                            hint + "\n\nAn adversarial hidden-style test you did "
++                            "NOT see publicly failed:\n" + _shorten(diag, 1000)
++                        )
++                        if (llm.remaining_calls >= 1
++                                and llm.remaining_tokens >= 500):
++                            repaired = _attempt_generate(
++                                task, llm,
++                                prior_code=best_passing,
++                                feedback=adv_fb,
++                                max_tokens=min(2400,
++                                               llm.remaining_tokens - 400),
++                                temperature=0.25,
++                            )
++                            if repaired:
++                                ok2, _ = _static_check(repaired, entry_point)
++                                if ok2 and sandbox.remaining_execs >= 1:
++                                    try:
++                                        r_pub = sandbox.run_code(
++                                            repaired,
++                                            test_code=public_tests,
++                                            timeout=4.5,
++                                        )
++                                    except Exception:
++                                        r_pub = None
++                                    if r_pub is not None and r_pub.get("passed"):
++                                        ok_adv = True
++                                        if sandbox.remaining_execs >= 1:
++                                            try:
++                                                r_adv2 = sandbox.run_code(
++                                                    repaired,
++                                                    test_code=adv,
++                                                    timeout=4.5,
++                                                )
++                                                ok_adv = bool(
++                                                    r_adv2.get("passed")
++                                                )
++                                            except Exception:
++                                                ok_adv = False
++                                        if ok_adv:
++                                            best_passing = repaired
++                                            last_code = repaired
++
++            # Budget-gated hardening pass (secondary safety net).
+             for _ in range(2):
+                 if (llm.remaining_calls < 2
+                         or llm.remaining_tokens < 4000
+@@ -416,7 +533,9 @@
+                 if not ok2:
+                     break
+                 try:
+-                    r2 = sandbox.run_code(hardened, test_code=public_tests, timeout=4.5)
++                    r2 = sandbox.run_code(
++                        hardened, test_code=public_tests, timeout=4.5
++                    )
+                 except Exception:
+                     break
+                 if r2.get("passed"):

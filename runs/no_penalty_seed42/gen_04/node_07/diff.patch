@@ -1,0 +1,252 @@
+--- node_06.py
++++ node_07.py
+@@ -1,5 +1,7 @@
+ """
+-Generation 4 Harness — static pre-checks + categorized repair + budget-gated hardening.
++Generation 4.1 Harness — module-level static verification, future-import
++sanitization, categorized repair with fresh-restart fallback, budget-gated
++hardening.
+ 
+ Contract:
+     def solve(task: dict, llm, sandbox) -> str
+@@ -21,7 +23,7 @@
+ import ast
+ import re
+ 
+-HARNESS_VERSION = "gen_4_static_categorize_harden"
++HARNESS_VERSION = "gen_4_1_toplevel_static_futurefix"
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -59,6 +61,17 @@
+         return ""
+     code = re.sub(r"^```(?:python|py)?\s*\n", "", code, count=1, flags=re.IGNORECASE)
+     code = re.sub(r"\n```\s*$", "", code, count=1)
++    # Strip future imports: sandbox runners may prepend a header line, which
++    # would push a `from __future__` directive off line 1 and cause a
++    # "must occur at the beginning of the file" SyntaxError.
++    lines = code.splitlines()
++    filtered = []
++    for ln in lines:
++        s = ln.strip()
++        if s.startswith("from __future__ import") or s.startswith("from __future__"):
++            continue
++        filtered.append(ln)
++    code = "\n".join(filtered)
+     return code.strip()
+ 
+ 
+@@ -70,11 +83,31 @@
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Static AST pre-check (no sandbox exec consumed)
+-# ---------------------------------------------------------------------------
++# Static AST pre-check — enforces entry point at MODULE scope.
++#
++# Walks control-flow blocks (If/Try/With/For/While) so conditional or
++# guarded definitions still count, but deliberately does NOT descend into
++# FunctionDef/AsyncFunctionDef/ClassDef bodies (which would mask a nested
++# definition that isn't actually reachable at module level).
++# ---------------------------------------------------------------------------
++
++def _iter_module_scope(nodes):
++    """Yield AST nodes reachable at module scope without entering function
++    or class bodies."""
++    stack = list(nodes)
++    while stack:
++        node = stack.pop()
++        yield node
++        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
++            # Do NOT descend; only the outer name matters at module scope.
++            continue
++        for child in ast.iter_child_nodes(node):
++            stack.append(child)
++
+ 
+ def _static_check(code: str, entry_point: str):
+-    """Return (ok, reason). ok=True iff code parses and defines entry_point."""
++    """Return (ok, reason). ok=True iff code parses and defines entry_point
++    at module scope."""
+     if not code or not code.strip():
+         return False, "Empty code returned."
+     try:
+@@ -83,23 +116,35 @@
+         return False, "SyntaxError: %s" % (e,)
+     except Exception as e:
+         return False, "Parse error: %s" % (e,)
++
+     if not entry_point:
+         return True, ""
++
+     found = False
+-    for node in ast.walk(tree):
++    for node in _iter_module_scope(tree.body):
+         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+             if node.name == entry_point:
+                 found = True
+                 break
+-        if isinstance(node, ast.Assign):
++        elif isinstance(node, ast.Assign):
+             for t in node.targets:
+                 if isinstance(t, ast.Name) and t.id == entry_point:
+                     found = True
+                     break
+             if found:
+                 break
++        elif isinstance(node, ast.AnnAssign):
++            tgt = node.target
++            if isinstance(tgt, ast.Name) and tgt.id == entry_point:
++                found = True
++                break
++
+     if not found:
+-        return False, "Entry point '%s' is not defined at module level." % entry_point
++        return False, (
++            "Entry point '%s' is not defined at module (top) level. Name errors "
++            "often indicate it was nested inside another function or class, or "
++            "misspelled." % entry_point
++        )
+     return True, ""
+ 
+ 
+@@ -135,7 +180,8 @@
+         return (
+             "name",
+             "NAME ERROR: a variable or function is undefined. Check spellings, "
+-            "parameters, and any imports (only stdlib is allowed).",
++            "parameters, and any imports (only stdlib is allowed). Ensure the "
++            "entry-point function is defined at module top level.",
+         )
+     if "type" in et or "TypeError" in stderr:
+         return (
+@@ -193,12 +239,47 @@
+             "content": (
+                 "You are an expert Python programmer. Return ONLY valid, self-contained "
+                 "Python code inside a single ```python ... ``` block. Match the required "
+-                "entry-point name exactly. Handle edge cases (empty inputs, single "
+-                "elements, duplicates, ties, negative/zero values, boundary conditions) "
+-                "and keep algorithmic complexity reasonable for large inputs."
++                "entry-point name exactly and define it at MODULE TOP LEVEL. Handle "
++                "edge cases (empty inputs, single elements, duplicates, ties, "
++                "negative/zero values, boundary conditions) and keep algorithmic "
++                "complexity reasonable for large inputs. Do not rely on non-stdlib "
++                "imports."
+             ),
+         },
+         {"role": "user", "content": prompt},
++    ]
++    resp = llm.generate(messages, temperature=temperature, max_tokens=max_tokens)
++    return _sanitize_code(_extract_code(resp))
++
++
++def _fresh_restart(task, llm, failure_summary: str,
++                   max_tokens: int = 2600, temperature: float = 0.5) -> str:
++    """Ask the model for a clean-slate reimplementation when iterative repair
++    has stalled, keeping the original specification visible."""
++    prompt = task.get("prompt") or ""
++    starter = task.get("starter_code") or ""
++    if starter.strip():
++        prompt += "\n\nExisting/buggy code to fix:\n```python\n" + starter + "\n```"
++    messages = [
++        {
++            "role": "system",
++            "content": (
++                "You are an expert Python programmer. Rework the solution from "
++                "scratch to correct the failing behavior. Return ONLY one complete "
++                "self-contained ```python``` code block. The required entry point "
++                "must be defined at module top level."
++            ),
++        },
++        {
++            "role": "user",
++            "content": (
++                "A previous attempt failed. Discard its structure and re-implement "
++                "the specification cleanly, paying careful attention to the "
++                "described failure.\n\n"
++                "Prior failures:\n" + (failure_summary or "(none)") + "\n\n"
++                "Specification:\n" + prompt
++            ),
++        },
+     ]
+     resp = llm.generate(messages, temperature=temperature, max_tokens=max_tokens)
+     return _sanitize_code(_extract_code(resp))
+@@ -246,6 +327,8 @@
+     best_passing = ""
+     last_code = ""
+     feedback = ""
++    failure_summary = ""
++    fail_streak = 0
+ 
+     # Absolute ceilings to stay well within 6 calls / 16000 tokens / 12 execs.
+     for attempt in range(6):
+@@ -256,21 +339,35 @@
+ 
+         remaining_tok = llm.remaining_tokens
+         max_tokens = 2400 if remaining_tok > 3200 else max(500, remaining_tok - 400)
+-        temperature = 0.2 if attempt == 0 else 0.35
+-
+-        code = _attempt_generate(
+-            task,
+-            llm,
+-            prior_code=last_code,
+-            feedback=feedback,
+-            max_tokens=max_tokens,
+-            temperature=temperature,
+-        )
++
++        # Strategy selection: iterative repair for the first two attempts,
++        # then a clean-slate restart when we've stalled in a local minimum.
++        if fail_streak >= 2 and llm.remaining_calls >= 2 and remaining_tok >= 2800:
++            code = _fresh_restart(
++                task,
++                llm,
++                failure_summary=failure_summary,
++                max_tokens=min(2600, remaining_tok - 400),
++                temperature=0.5,
++            )
++            fail_streak = 0  # reset so we resume iterative repair after restart
++        else:
++            temperature = 0.2 if attempt == 0 else 0.35
++            code = _attempt_generate(
++                task,
++                llm,
++                prior_code=last_code,
++                feedback=feedback,
++                max_tokens=max_tokens,
++                temperature=temperature,
++            )
++
+         if not code:
+             feedback = (
+                 "No valid Python code was found in your previous response. "
+                 "Return ONLY a single complete ```python``` code block."
+             )
++            fail_streak += 1
+             continue
+ 
+         # Static pre-check — avoid wasting sandbox executions on broken code.
+@@ -278,10 +375,12 @@
+         if not ok:
+             feedback = (
+                 "STATIC CHECK FAILED: " + reason + "\n"
+-                "Ensure the code is complete, syntactically valid Python, and defines "
+-                "the required entry point at module level."
++                "Ensure the code is complete, syntactically valid Python, and the "
++                "entry point is defined at module top level."
+             )
++            failure_summary += "\n- " + reason
+             last_code = code
++            fail_streak += 1
+             continue
+ 
+         last_code = code
+@@ -332,6 +431,8 @@
+         stdout = result.get("stdout") or ""
+         diag = stderr if stderr.strip() else stdout
+         feedback = hint + "\n\nError output:\n" + _shorten(diag, 1200)
++        failure_summary += "\n- " + kind + ": " + _shorten(diag, 400)
++        fail_streak += 1
+ 
+         if llm.remaining_calls <= 0:
+             break

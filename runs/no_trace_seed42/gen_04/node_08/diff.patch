@@ -1,0 +1,135 @@
+--- node_05.py
++++ node_08.py
+@@ -1,6 +1,7 @@
++import ast
+ import re
+ 
+-HARNESS_VERSION = "gen_3_adversarial_checklist"
++HARNESS_VERSION = "gen_4_ast_guard_adversarial"
+ 
+ _SYS = (
+     "You are an expert Python programmer. Write clean, self-contained, deterministic Python "
+@@ -19,9 +20,8 @@
+ _CHECKLIST = (
+     "Cover as many of these categories as apply, using 12-35 lines total: "
+     "(1) empty/degenerate input, (2) single element, (3) duplicates and ties, "
+-    "(4) negative and zero values, (5) boundary sizes, (6) large input (time complexity, "
+-    "no infinite loops), (7) input immutability (deep-compare inputs before/after the call), "
+-    "(8) strict exception type/behavior if the spec requires errors."
++    "(4) negative and zero values, (5) boundary sizes, (6) large input (time complexity), "
++    "(7) input immutability, (8) strict exception type if the spec requires errors."
+ )
+ 
+ 
+@@ -38,6 +38,23 @@
+     return max(blocks, key=len).strip()
+ 
+ 
++def _valid_syntax(code, entry=None):
++    if not code or not code.strip():
++        return False, "empty code"
++    try:
++        tree = ast.parse(code)
++    except SyntaxError as e:
++        return False, "SyntaxError: " + str(e)
++    if entry:
++        names = set()
++        for node in ast.walk(tree):
++            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
++                names.add(node.name)
++        if entry not in names:
++            return False, "entry point '" + entry + "' is not defined"
++    return True, ""
++
++
+ def _rem_calls(llm):
+     try:
+         return llm.remaining_calls
+@@ -85,10 +102,11 @@
+     if not res:
+         return "no result"
+     return (
+-        f"returncode={res.get('returncode')} timed_out={res.get('timed_out')} "
+-        f"error_type={res.get('error_type')}\n"
+-        f"STDOUT:\n{(res.get('stdout') or '')[-400:]}\n"
+-        f"STDERR:\n{(res.get('stderr') or '')[-800:]}"
++        "returncode=" + str(res.get("returncode")) +
++        " timed_out=" + str(res.get("timed_out")) +
++        " error_type=" + str(res.get("error_type")) +
++        "\nSTDOUT:\n" + (res.get("stdout") or "")[-400:] +
++        "\nSTDERR:\n" + (res.get("stderr") or "")[-800:]
+     )
+ 
+ 
+@@ -104,9 +122,8 @@
+ def _adv_user(prompt, code):
+     return (
+         "Write a short Python test script (12-35 lines) with top-level assert statements "
+-        "(no pytest, no unittest). Import only from the standard library. The script is "
+-        "concatenated AFTER the solution, so the entry function is already in scope - do "
+-        "NOT redefine it. " + _CHECKLIST +
++        "(no pytest, no unittest). The script is concatenated AFTER the solution, so the "
++        "entry function is already in scope - do NOT redefine it. " + _CHECKLIST +
+         "\n\nTASK SPEC:\n" + prompt +
+         "\n\nCURRENT SOLUTION:\n```python\n" + code + "\n```"
+     )
+@@ -153,7 +170,7 @@
+ 
+     best = ""
+     verified = False
+-    last_res = None
++    last_fail = None
+ 
+     # Phase A: generate / repair loop against public tests (up to 3 attempts).
+     for attempt in range(3):
+@@ -162,7 +179,7 @@
+         else:
+             user = (
+                 base_user + "\n\nYour previous attempt:\n```python\n" + best +
+-                "\n```\n\nIt FAILED the public tests:\n" + _fmt_failure(last_res) +
++                "\n```\n\nIt FAILED:\n" + (last_fail or "") +
+                 "\n\nDiagnose the root cause and return the FULL corrected code in a "
+                 "single ```python ... ``` block. Do not include test code."
+             )
+@@ -175,8 +192,13 @@
+             break
+         code = _extract_code(resp, entry)
+         if not code:
++            last_fail = "empty extraction"
+             continue
++        ok, err = _valid_syntax(code, entry)
+         best = code
++        if not ok:
++            last_fail = err
++            continue
+         if not tests:
+             verified = True
+             break
+@@ -186,7 +208,7 @@
+         if res.get("passed"):
+             verified = True
+             break
+-        last_res = res
++        last_fail = _fmt_failure(res)
+ 
+     # Phase B: checklist-driven adversarial test synthesis -> verify -> repair.
+     if (
+@@ -201,11 +223,13 @@
+             if ares and not ares.get("passed"):
+                 cand = _repair_with_extra(llm, prompt, best, tests, adv, ares, entry)
+                 if cand and cand != best:
+-                    pr = _run(sandbox, cand, tests) if tests else {"passed": True}
+-                    if pr and pr.get("passed"):
+-                        ar = _run(sandbox, cand, adv)
+-                        if ar and ar.get("passed"):
+-                            best = cand
++                    cok, _ = _valid_syntax(cand, entry)
++                    if cok:
++                        pr = _run(sandbox, cand, tests) if tests else {"passed": True}
++                        if pr and pr.get("passed"):
++                            ar = _run(sandbox, cand, adv)
++                            if ar and ar.get("passed"):
++                                best = cand
+ 
+     if not best:
+         best = starter

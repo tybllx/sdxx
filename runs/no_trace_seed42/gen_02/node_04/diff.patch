@@ -1,0 +1,29 @@
+--- node_02.py
++++ node_04.py
+@@ -88,7 +88,7 @@
+     return u
+ 
+ 
+-def solve(task: dict, llm, sandbox) -> str:
++def solve(task, llm, sandbox):
+     entry = task.get("entry_point") or ""
+     prompt = task.get("prompt") or ""
+     tests = task.get("public_tests") or ""
+@@ -99,7 +99,7 @@
+     verified = not bool(tests)
+     last_res = None
+ 
+-    # Phase A: generate + repair loop against public tests (fresh context per attempt)
++    # Phase A: generate + repair loop against public tests
+     for attempt in range(3):
+         if attempt == 0:
+             user = base_user
+@@ -162,7 +162,7 @@
+         if adv_tests:
+             ares = _run(sandbox, best, adv_tests)
+             if ares and not ares.get("passed"):
+-                if _rem_calls(llm) >= 1 and _rem_tokens(llm) >= 1500:
++                if _rem_calls(llm) >= 1 and _rem_tokens(llm) >= 1500 and _rem_execs(sandbox) >= 2:
+                     fix_user = (
+                         "This solution passes the public tests but FAILS the additional "
+                         "edge-case tests below. Fix the solution so ALL tests (public + "

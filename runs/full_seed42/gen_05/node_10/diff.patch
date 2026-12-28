@@ -1,0 +1,10 @@
+--- node_07.py
++++ node_10.py
+@@ -1,6 +1,6 @@
+ import re
+ 
+-HARNESS_VERSION = "gen_4_contract_edge_loop"
++HARNESS_VERSION = "gen_5_contract_edge_loop"
+ 
+ SYS_CODER = (
+     "You are an expert Python programmer. Before writing code, internally enumerate "

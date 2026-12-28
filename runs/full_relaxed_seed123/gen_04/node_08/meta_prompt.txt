@@ -1,0 +1,165 @@
+=== EVOLUTION CONTEXT (Generation 4, Candidate 2) ===
+Parent Node: node_03 (gen=2, fitness_evo=0.7760, pass_rate_evo=0.7778, LOC=82)
+
+=== ARCHIVE LINEAGE SUMMARY ===
+NodeID | Parent | Gen | Status | EvoPass | PubPass | Fitness | AvgCalls | AvgTok | LOC | Summary
+node_00 | - | 0 | accepted | 0.778 | 0.889 | 0.777 | 1.00 | 1375 | 62 | Single-shot code generation without sandbox feedback.
+node_01 | node_00 | 1 | evaluated_suboptimal | 0.722 | 0.833 | 0.717 | 2.94 | 6044 | 145 | Completed the harness with the required `solve(task, llm, sandbox) -> str` entry point: (1
+node_02 | node_00 | 1 | evaluated_suboptimal | 0.611 | 0.722 | 0.603 | 3.11 | 8456 | 133 | Replaced single-shot generation with a two-stage agentic loop: (1) public-test verify-and-
+node_03 | node_00 | 2 | accepted | 0.778 | 0.889 | 0.776 | 1.11 | 1882 | 82 | Added an edge-case-focused system prompt (empty/degenerate inputs, tie-breaking, state iso
+node_04 | node_03 | 2 | rejected_gate | 0.000 | 0.000 | -1.000 | 0.00 | 0 | 222 | Re-submitted the complete self-contained harness with verified top-level `def solve(task: 
+node_05 | node_03 | 3 | evaluated_suboptimal | 0.722 | 0.778 | 0.714 | 2.89 | 7927 | 172 | Added AST syntax-guard repair before touching the sandbox, replaced the single repair shot
+node_06 | node_03 | 3 | rejected_gate | 0.000 | 0.000 | -1.000 | 0.00 | 0 | 143 | Added (a) a static AST syntax guard that triggers an immediate, sandbox-free repair call o
+node_07 | node_00 | 4 | rejected_gate | 0.000 | 0.000 | -1.000 | 0.00 | 0 | 202 | Added (1) an AST syntax guard + sandbox-free syntax repair call, (2) a budget-gated public
+
+=== PARENT EVALUATION FEEDBACK ===
+Evolution Set Performance: hidden_pass_rate=0.778 (14/18), public_pass_rate=0.889 (16/18), public_to_hidden_gap=0.111 (2 tasks passed public tests ONLY and failed hidden tests).
+Resource Usage: avg_calls=1.11, avg_tokens=1882, avg_execs=1.00, harness_crashes=0.
+Error Taxonomy on Failed Tasks: {"ValueError": 1, "AssertionError": 2, "SyntaxError": 1}
+Category Breakdown: {"parser_dsl": {"total": 5, "passed": 3, "pass_rate": 0.6}, "stateful_sys": {"total": 4, "passed": 4, "pass_rate": 1.0}, "algo_constrained": {"total": 6, "passed": 4, "pass_rate": 0.6667}, "data_transform": {"total": 3, "passed": 3, "pass_rate": 1.0}}
+
+Representative Failed Task Traces (from D_evo):
+
+[Failure 1] category=parser_dsl | status=PASSED_PUBLIC_BUT_FAILED_HIDDEN | error_type=ValueError | calls=1 | execs=1 | tokens=2362
+HarnessError: None
+Traceback/Stderr:
+ == 2
+  File "e:\sdxx\.sandbox_tmp\run_39f2837f0047\runner.py", line 230, in eval_expr
+    return parser.parse()
+  File "e:\sdxx\.sandbox_tmp\run_39f2837f0047\runner.py", line 57, in parse
+    val = self.parse_ternary()
+  File "e:\sdxx\.sandbox_tmp\run_39f2837f0047\runner.py", line 70, in parse_ternary
+    self._skip_false_branch()
+  File "e:\sdxx\.sandbox_tmp\run_39f2837f0047\runner.py", line 83, in _skip_false_branch
+    raise ValueError("unterminated ternary")
+ValueError: unterminated ternary
+
+[Failure 2] category=algo_constrained | status=PASSED_PUBLIC_BUT_FAILED_HIDDEN | error_type=AssertionError | calls=1 | execs=1 | tokens=993
+HarnessError: None
+Traceback/Stderr:
+Traceback (most recent call last):
+  File "e:\sdxx\.sandbox_tmp\run_d4fb105a3d84\runner.py", line 98, in <module>
+    assert schedule_jobs(jobs2, gap=0, max_jobs=3) == (15, ["a", "b", "c"])
+AssertionError
+
+[Failure 3] category=parser_dsl | status=FAILED_PUBLIC_AND_HIDDEN | error_type=SyntaxError | calls=2 | execs=1 | tokens=7702
+HarnessError: None
+Traceback/Stderr:
+SyntaxError: expected an indented block after 'else' statement on line 290 (line 290)
+
+[Failure 4] category=algo_constrained | status=FAILED_PUBLIC_AND_HIDDEN | error_type=AssertionError | calls=2 | execs=1 | tokens=2270
+HarnessError: None
+Traceback/Stderr:
+Traceback (most recent call last):
+  File "e:\sdxx\.sandbox_tmp\run_e55bdf31ded3\runner.py", line 68, in <module>
+    assert make_change(12, {8: 1, 6: 2, 4: 1}) == {8: 1, 4: 1}
+AssertionError
+
+=== PARENT HARNESS SOURCE (`node_03`) ===
+```python
+"""
+Gen 2 Candidate 1 harness.
+
+Contract:
+    def solve(task, llm, sandbox) -> str
+
+Strategy:
+    1. Single high-quality generation with an edge-case-oriented system prompt
+       (matches the parent's strength; no schema bloat).
+    2. Run visible tests in the sandbox only when public tests exist.
+    3. If visible tests fail AND budgets permit, do ONE repair turn with the
+       failure traceback so the model can fix genuine logic bugs.
+    4. Never exceed budgets; read remaining_* before any invocation.
+"""
+
+import re
+
+HARNESS_VERSION = "gen_2_c1"
+
+
+def _extract_code(text: str) -> str:
+    if not text:
+        return ""
+    lines = text.splitlines()
+    blocks, in_block, buf = [], False, []
+    for ln in lines:
+        st = ln.strip()
+        if not in_block:
+            if re.match(r"^```(?:python|py)?\s*$", st, flags=re.IGNORECASE):
+                in_block = True
+                buf = []
+        else:
+            if st == "```":
+                blocks.append("\n".join(buf).strip())
+                in_block = False
+                buf = []
+            else:
+                buf.append(ln)
+    if in_block and buf:
+        blocks.append("\n".join(buf).strip())
+    if blocks:
+        return max(blocks, key=len).strip()
+    return text.strip()
+
+
+_SYSTEM = (
+    "You are an expert Python engineer. Return ONLY valid, self-contained Python "
+    "code in a ```python ... ``` block, defining the exact required signature. "
+    "Handle corner cases rigorously: empty and degenerate inputs, single-element "
+    "inputs, tie-breaking and ordering rules, duplicate handling, state isolation "
+    "between calls, mutation of caller-provided structures, and error conditions "
+    "exactly as specified. No prose, no comments outside the code block."
+)
+
+
+def _user_prompt(task: dict, extra: str = "") -> str:
+    parts = [task["prompt"]]
+    if task.get("starter_code"):
+        parts.append(
+            "Existing code to fix:\n```python\n" + task["starter_code"] + "\n```"
+        )
+    if extra:
+        parts.append(extra)
+    return "\n\n".join(parts)
+
+
+def solve(task: dict, llm, sandbox) -> str:
+    messages = [
+        {"role": "system", "content": _SYSTEM},
+        {"role": "user", "content": _user_prompt(task)},
+    ]
+    response = llm.generate(messages, temperature=0.2, max_tokens=2200)
+    code = _extract_code(response)
+
+    public_tests = (task.get("public_tests") or "").strip()
+    if not public_tests:
+        return code
+
+    # Need room for at least one verify exec AND a possible repair call.
+    if sandbox.remaining_execs < 2 or llm.remaining_calls < 1 or llm.remaining_tokens < 2500:
+        return code
+
+    result = sandbox.run_code(code, public_tests, timeout=3.0)
+    if result.get("passed"):
+        return code
+
+    stderr = (result.get("stderr") or "")[-1200:]
+    diag = (
+        "Your previous code failed the visible tests. Fix the logic bug "
+        "(pay special attention to edge cases: empty/degenerate inputs, "
+        "tie-breaking, state isolation, mutation of inputs) and return the "
+        "full corrected Python file only.\n\n"
+        "Failure traceback:\n" + stderr
+    )
+    messages.append({"role": "assistant", "content": code})
+    messages.append({"role": "user", "content": diag})
+
+    response2 = llm.generate(messages, temperature=0.2, max_tokens=2200)
+    code2 = _extract_code(response2)
+    return code2 if code2 else code
+```
+
+=== DESIGN GUIDANCE ===
+Explore a DISTINCT algorithmic/orchestration improvement direction compared to greedy tweaks (e.g., adversarial edge-case test synthesis, differential brute-force checking, plan-then-code decomposition, multi-candidate tournament verification, AST/static pre-checks, or targeted traceback repair).
+Remember: Passing `public_tests` alone is NOT enough — hidden tests probe corner cases, empty/degenerate inputs, large-input time complexity, tie-breaking, state isolation, and strict error handling. Think carefully about what general agentic Harness mechanisms close the public-to-hidden gap while staying within the 6-call / 16000-token budget.
+Produce the complete improved `harness.py` now.

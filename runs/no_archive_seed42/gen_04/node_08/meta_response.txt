@@ -1,0 +1,65 @@
+<hypothesis>The parent's hardening pass relies on a pure LLM self-review ("enumerate edge cases then re-implement"), which is an unstable, self-confirming channel: the model usually re-emits nearly identical logic and never actually exercises the corner cases. Replacing it with a distinct mechanism — adversarial test synthesis where the model emits concrete `assert` statements that are *executed* against the candidate in the sandbox — creates a real verification signal. Failures from those synthesized assertions are grounded evidence of a hidden-test-style bug (empty inputs, ties, whitespace, state isolation, strict error handling), which is far more actionable for repair than passive self-critique, while staying within the 6-call / 16000-token budget.</hypothesis>
+
+<changes>Replaced the two-stage "enumerate + re-implement" hardening pass with an adversarial-test-synthesis + sandbox-verification loop: the model writes 6–10 self-contained edge-case `assert`s derived from spec + visible tests, the harness runs them against the candidate, and only if they fail does it invoke a targeted repair that must still pass the visible tests. Kept the baseline → repair loop, AST name checks, and all budget guards intact.</changes>
+
+<code_python>
+"""
+Gen-5 Harness: baseline -> repair loop -> adversarial-test synthesis & verification.
+
+Contract:
+    def solve(task: dict, llm, sandbox) -> str
+"""
+
+import ast
+import re
+
+HARNESS_VERSION = "gen_5_adversarial_tests"
+
+_SYS = (
+    "You are an expert Python programmer. Return ONLY valid, concise, self-contained "
+    "Python code inside a single ```python ... ``` block that satisfies the specification. "
+    "Do not include explanation or extra prose."
+)
+
+_TEST_SYS = (
+    "You write adversarial unit tests that expose subtle bugs. "
+    "Return ONLY valid Python `assert` statements, one per line, no prose, no fences."
+)
+
+
+def _extract_code(text):
+    if not text:
+        return ""
+    lines = text.splitlines()
+    blocks, in_block, buf = [], False, []
+    for ln in lines:
+        st = ln.strip()
+        if not in_block:
+            if re.match(r"^```(?:python|py)?\s*$", st, flags=re.IGNORECASE):
+                in_block, buf = True, []
+        else:
+            if st == "```":
+                blocks.append("\n".join(buf).strip())
+                in_block, buf = False, []
+            else:
+                buf.append(ln)
+    if in_block and buf:
+        blocks.append("\n".join(buf).strip())
+    if blocks:
+        return max(blocks, key=len).strip()
+    return text.strip()
+
+
+def _has_budget(llm, min_tokens=500):
+    try:
+        if llm.remaining_calls is None or llm.remaining_calls < 1:
+            return False
+        if llm.remaining_tokens is None or llm.remaining_tokens < min_tokens:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _safe_gen(llm, messages, max_tokens=2400, temperature=0.2):
+    if not _

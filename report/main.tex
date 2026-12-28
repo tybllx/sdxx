@@ -1,0 +1,175 @@
+\documentclass[11pt,a4paper]{ctexart}
+
+% ---------- 页面与版式 ----------
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{setspace}
+\setstretch{1.22}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{microtype}
+
+% ---------- 数学与算子 ----------
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{mathrsfs}
+\DeclareMathOperator{\Rollout}{rollout}
+\DeclareMathOperator{\UCB}{ucb}
+\DeclareMathOperator{\LOC}{loc}
+\DeclareMathOperator{\Fit}{fit}
+
+\theoremstyle{definition}
+\newtheorem{definition}{定义}[section]
+\newtheorem{remark}{评注}[section]
+
+% ---------- 图表与代码 ----------
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{listings}
+\usepackage[font=small,labelfont=bf,labelsep=period]{caption}
+
+% ---------- 参考文献与超链接 ----------
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=inkslate,citecolor=inkmoss,urlcolor=inkslate]{hyperref}
+
+% ---------- 与插图统一的低饱和油画配色 ----------
+\definecolor{inkcharcoal}{HTML}{2C313A}
+\definecolor{inkterracotta}{HTML}{863B20}
+\definecolor{inkslate}{HTML}{5D6EA3}
+\definecolor{inkmoss}{HTML}{557A4B}
+\definecolor{codebg}{HTML}{FAF9F7}
+\definecolor{codeframe}{HTML}{D8D3CA}
+\definecolor{diffadd}{HTML}{557A4B}
+\definecolor{diffdel}{HTML}{C46542}
+\definecolor{diffhdr}{HTML}{5D6EA3}
+\definecolor{rulegray}{HTML}{DCE0EA}
+\definecolor{szucrimson}{HTML}{950040}
+
+% ---------- 封面个人信息与代码仓库地址 ----------
+\newcommand{\CourseName}{深度学习}
+\newcommand{\StudentID}{2610670065}
+\newcommand{\StudentName}{唐云波}
+\newcommand{\InstructorName}{吉君恺}
+\newcommand{\RepoURL}{https://github.com/tybllx/sdxx}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{inkslate}\bfseries,
+  commentstyle=\color{inkmoss}\itshape,
+  stringstyle=\color{inkterracotta},
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  columns=flexible,
+  keepspaces=true,
+  showstringspaces=false,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=1.6em,
+  xrightmargin=0.4em,
+  framexleftmargin=1.0em,
+  framexrightmargin=0.2em
+}
+
+\renewcommand{\lstlistingname}{清单}
+\setcounter{tocdepth}{2}
+
+\lstdefinelanguage{diff}{
+  morecomment=[f][\color{diffhdr}]{@@},
+  morecomment=[f][\color{diffhdr}]{---},
+  morecomment=[f][\color{diffhdr}]{+++},
+  morecomment=[f][\color{diffadd}]{+},
+  morecomment=[f][\color{diffdel}]{-},
+}
+
+% ---------- 页眉页脚 ----------
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[C]{\small\color{gray} \leftmark}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% ---------- 标题样式 ----------
+\titleformat{\section}{\Large\bfseries\color{inkcharcoal}}{\thesection}{0.8em}{}[\color{rulegray}\titlerule]
+\titleformat{\subsection}{\large\bfseries\color{inkcharcoal}}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\color{inkterracotta}}{\thesubsubsection}{0.5em}{}
+
+\begin{document}
+
+% ---------- 封面首页（深圳大学官方校徽与课程信息） ----------
+\begin{titlepage}
+  \centering
+  \vspace*{1.2cm}
+  \includegraphics[width=5.4cm]{figures/szu_lockup_v.png}\par
+
+  \vspace{1.6cm}
+  {\color{szucrimson}\rule{\textwidth}{1.5pt}}\\[0.75cm]
+  {\huge\bfseries\color{inkcharcoal} 递归自我改进：参数与框架双轨演化综述\\[0.42em]
+  及最小闭环系统 EvoHarness 实证研究\par}
+  \vspace{0.55cm}
+  {\large\itshape\color{gray} Parameter- and Harness-Level Recursive Self-Improvement:\\
+  A Critical Survey and an Empirical Study via EvoHarness\par}
+  \vspace{0.65cm}
+  {\color{szucrimson}\rule{\textwidth}{1.5pt}}
+
+  \vfill
+  \renewcommand{\arraystretch}{2.1}
+  {\large\color{inkcharcoal}
+  \begin{tabular}{r@{\hspace{0.8em}}c}
+    \textbf{课程名称：} & \underline{\makebox[7.4cm][c]{\CourseName}} \\
+    \textbf{学\qquad 号：} & \underline{\makebox[7.4cm][c]{\StudentID}} \\
+    \textbf{姓\qquad 名：} & \underline{\makebox[7.4cm][c]{\StudentName}} \\
+    \textbf{任课教师：} & \underline{\makebox[7.4cm][c]{\InstructorName}} \\
+  \end{tabular}
+  }
+  \vspace*{2.0cm}
+\end{titlepage}
+
+% ---------- 摘要与目录 ----------
+\thispagestyle{plain}
+\vspace*{0.6cm}
+\begin{center}
+  {\Large\bfseries\color{inkcharcoal} 摘\quad 要\par}
+\end{center}
+\vspace{0.4cm}
+\noindent 递归自我改进（Recursive Self-Improvement，RSI）研究如何在极少人工干预下，使智能系统通过迭代修改自身参数或外部运行控制框架（Harness）实现能力演进。本文第一部分构建了统一的参数与框架双轨形式化表述，梳理 2022 至 2026 年两条技术主线的代表性研究，剖析生成--验证不对称性、诊断更新与谱系档案治理等核心机制，并凝练出结构性坍缩、规范博弈、探索饱和、计算预算混淆与纵向误演化五大瓶颈。第二部分面向代码算法合成与多缺陷调试任务，实现并验证了冻结底座权重条件下的最小框架级闭环系统 EvoHarness，在 100 道独立可验证任务构成的 AlgoDebug-Bench 与 AlgoDebug-Hard 双难度基准上完成 6 组进化与消融运行及 70 道未见留出任务评估。结果表明，EvoHarness 在无人工改写条件下自发涌现出包含契约规划、沙箱修复、规格对抗自测与回滚保护的多阶段控制流，将演化集通过率由 83.3\% 提升至 100.0\%、验证集通过率由 75.0\% 提升至 83.3\%。在非饱和难题集上，外化沙箱反馈架构较隐式思维链参考提升 26.7 至 30.0 个百分点，且 EvoHarness 独占攻克 3 道全基线失败的复杂任务。然而，因果干预与逐题法证同时揭示了赢家诅咒、静态门控引发的安全效用摩擦，以及无外部真值校验自测导致的自我纠错悖论。这些发现为理解框架级 RSI 的能力边界与治理机制提供了可复现的实证依据。
+
+\vspace{0.8cm}
+\noindent\textbf{关键词：}递归自我改进；大语言模型智能体；运行控制框架演化；生成--验证不对称性；静态安全门控；自我修正悖论
+
+\vspace{0.35cm}
+\noindent\textbf{代码仓库：}\url{\RepoURL}
+
+\newpage
+\tableofcontents
+\newpage
+
+% ==================== 第一部分：RSI 综述报告 ====================
+\part*{第一部分\quad 递归自我改进研究综述报告}
+\addcontentsline{toc}{part}{第一部分：递归自我改进研究综述报告}
+
+\input{sections/01_survey_intro}
+\input{sections/02_survey_taxonomy}
+\input{sections/03_survey_mechanisms}
+\input{sections/04_survey_bottlenecks}
+
+\newpage
+% ==================== 第二部分：最小闭环实验技术报告 ====================
+\part*{第二部分\quad 最小递归自我改进闭环系统实证研究}
+\addcontentsline{toc}{part}{第二部分：最小递归自我改进闭环系统实证研究}
+
+\input{sections/05_exp_results}
+\input{sections/06_exp_discussion}
+\input{sections/07_exp_methods}
+
+\newpage
+\bibliographystyle{unsrtnat}
+\bibliography{refs}
+
+\end{document}

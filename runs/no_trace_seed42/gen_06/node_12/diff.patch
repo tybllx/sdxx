@@ -1,0 +1,132 @@
+--- node_02.py
++++ node_12.py
+@@ -1,6 +1,7 @@
++import ast
+ import re
+ 
+-HARNESS_VERSION = "gen_2_adv_edge_tests"
++HARNESS_VERSION = "gen_6_tournament"
+ 
+ _SYS = (
+     "You are an expert Python programmer. Write clean, self-contained Python code that "
+@@ -25,6 +26,14 @@
+     return max(blocks, key=len).strip()
+ 
+ 
++def _syntax_ok(code):
++    try:
++        ast.parse(code)
++        return True
++    except Exception:
++        return False
++
++
+ def _rem_calls(llm):
+     try:
+         return llm.remaining_calls
+@@ -99,14 +108,14 @@
+     verified = not bool(tests)
+     last_res = None
+ 
+-    # Phase A: generate + repair loop against public tests (fresh context per attempt)
++    # Phase A: generate + repair against public tests (with static syntax pre-check)
+     for attempt in range(3):
+-        if attempt == 0:
++        if attempt == 0 or not best:
+             user = base_user
+         else:
+             user = (
+                 base_user + "\n\nYour previous attempt:\n```python\n" + best +
+-                "\n```\n\nIt FAILED the public tests:\n" + _fmt_failure(last_res) +
++                "\n```\n\nIt FAILED:\n" + _fmt_failure(last_res) +
+                 "\n\nDiagnose the bug and return the FULL corrected code in a single "
+                 "```python ... ``` block. Do not include test code."
+             )
+@@ -121,6 +130,12 @@
+         if not code:
+             continue
+         best = code
++        if not _syntax_ok(code):
++            last_res = {
++                "returncode": 1, "timed_out": False, "error_type": "SyntaxError",
++                "stdout": "", "stderr": "Generated code has a syntax error.",
++            }
++            continue
+         if not tests:
+             verified = True
+             break
+@@ -132,42 +147,39 @@
+             break
+         last_res = res
+ 
+-    # Phase B: adversarial edge-case test synthesis + verification + repair
++    # Phase B: adversarial edge-case synthesis + tournament verification/repair
+     if (
+-        verified and best
++        verified and best and _syntax_ok(best)
+         and _rem_calls(llm) >= 1
+         and _rem_tokens(llm) >= 1200
+         and _rem_execs(sandbox) >= 1
+     ):
+         adv_user = (
+-            "Write a SHORT Python test script (10-30 lines). Execute the assertions at "
+-            "module top level (no pytest). Import only from the standard library. The "
+-            "script is concatenated AFTER the solution, so the entry function is already "
+-            "in scope — do NOT redefine it. Focus on EDGE CASES: empty/degenerate input, "
+-            "single element, duplicates, ties, negative/zero values, boundary sizes, and "
+-            "error handling if the spec requires it. Return ONLY a single ```python ... ``` "
+-            "block containing the assertions.\n\n"
++            "Write a SHORT Python test script (10-30 lines). Execute assertions at module "
++            "top level (no pytest). Import only stdlib. The script runs AFTER the solution, "
++            "so the entry function is in scope - do NOT redefine it. Focus on EDGE CASES: "
++            "empty/degenerate input, single element, duplicates, ties, negative/zero values, "
++            "boundary sizes, and strict error handling if the spec requires it. Return ONLY "
++            "one ```python ... ``` block of assertions.\n\n"
+             "TASK SPEC:\n" + prompt +
+             "\n\nCANDIDATE SOLUTION:\n```python\n" + best + "\n```"
+         )
+         resp_adv = _call(
+             llm,
+-            [
+-                {"role": "system", "content": "You are a Python test engineer. Return ONLY one ```python ... ``` block of assertions."},
+-                {"role": "user", "content": adv_user},
+-            ],
++            [{"role": "system", "content": "You are a Python test engineer. Return ONLY one ```python ... ``` block of assertions."},
++             {"role": "user", "content": adv_user}],
+             800, temp=0.3,
+         )
+         adv_tests = _extract_code(resp_adv or "", entry)
+-        if adv_tests:
++        if adv_tests and _syntax_ok(adv_tests):
+             ares = _run(sandbox, best, adv_tests)
+             if ares and not ares.get("passed"):
+-                if _rem_calls(llm) >= 1 and _rem_tokens(llm) >= 1500:
++                if _rem_calls(llm) >= 1 and _rem_tokens(llm) >= 1500 and _rem_execs(sandbox) >= 2:
+                     fix_user = (
+-                        "This solution passes the public tests but FAILS the additional "
+-                        "edge-case tests below. Fix the solution so ALL tests (public + "
+-                        "edge-case) pass. Keep the same entry function. Return ONLY the "
+-                        "full corrected code in a single ```python ... ``` block.\n\n"
++                        "This solution passes the public tests but FAILS the edge-case tests "
++                        "below. Fix it so ALL tests (public + edge-case) pass. Keep the same "
++                        "entry function. Return ONLY the full corrected code in a single "
++                        "```python ... ``` block.\n\n"
+                         "TASK SPEC:\n" + prompt +
+                         "\n\nCURRENT SOLUTION:\n```python\n" + best + "\n```" +
+                         "\n\nPUBLIC TESTS:\n```python\n" + tests + "\n```" +
+@@ -181,13 +193,13 @@
+                         2400, temp=0.2,
+                     )
+                     cand = _extract_code(resp_fix or "", entry)
+-                    if cand and cand != best:
++                    if cand and cand != best and _syntax_ok(cand):
+                         pr = _run(sandbox, cand, tests)
+                         if pr and pr.get("passed"):
+                             ar = _run(sandbox, cand, adv_tests)
+                             if ar and ar.get("passed"):
+                                 best = cand
+ 
+-    if not best:
++    if not best or not _syntax_ok(best):
+         best = starter
+     return best

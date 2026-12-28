@@ -1,0 +1,35 @@
+# Python caches & temporary environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.sandbox_tmp/
+.venv/
+venv/
+v/
+
+# Secrets & local environment files
+.env
+.env.*
+*.key
+
+# LaTeX intermediate build files (keep main.pdf & source files)
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.bbl
+report/*.blg
+report/*.fls
+report/*.fdb_latexmk
+report/*.synctex.gz
+report/main_new.*
+report/main_szu.*
+report/figures/previews/
+report/figures/_szu_tmp/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

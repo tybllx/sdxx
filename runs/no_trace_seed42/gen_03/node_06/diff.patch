@@ -1,0 +1,199 @@
+--- node_05.py
++++ node_06.py
+@@ -1,41 +1,66 @@
+ import re
+ 
+-HARNESS_VERSION = "gen_3_adversarial_checklist"
++HARNESS_VERSION = "gen_4_differential_oracle"
+ 
+ _SYS = (
+     "You are an expert Python programmer. Write clean, self-contained, deterministic Python "
+-    "code that satisfies the specification exactly. Handle ALL corner cases: empty/degenerate "
+-    "inputs, single-element inputs, negative/zero values, duplicates, tie-breaking, boundary "
+-    "sizes, large-input time complexity, and strict error handling. Do NOT mutate input "
+-    "arguments. Use only the Python standard library and include every required import. "
++    "code satisfying the specification exactly. Handle ALL corner cases: empty/degenerate "
++    "inputs, single elements, negatives/zeros, duplicates, tie-breaking, boundary sizes, "
++    "large-input time complexity, and strict error behavior. Do NOT mutate input arguments. "
++    "Use only the Python standard library and include all required imports. "
+     "Return ONLY a single ```python ... ``` block containing the complete solution."
+ )
+ 
+ _TEST_SYS = (
+     "You are a meticulous Python test engineer. Output ONLY one ```python ... ``` block "
+-    "of top-level assert statements (no pytest, no redefinition of the solution function)."
++    "of top-level Python code that runs without pytest/unittest and exits with a non-zero "
++    "status on the FIRST failing assertion (use bare `assert` statements). "
++    "The block is concatenated AFTER the solution, so the entry function is already in "
++    "scope - do NOT redefine it. Keep total runtime comfortably under 2 seconds."
+ )
+ 
+-_CHECKLIST = (
+-    "Cover as many of these categories as apply, using 12-35 lines total: "
+-    "(1) empty/degenerate input, (2) single element, (3) duplicates and ties, "
+-    "(4) negative and zero values, (5) boundary sizes, (6) large input (time complexity, "
+-    "no infinite loops), (7) input immutability (deep-compare inputs before/after the call), "
+-    "(8) strict exception type/behavior if the spec requires errors."
++_DIFF_GUIDE = (
++    "Prefer a DIFFERENTIAL-ORACLE strategy when the task is algorithmic: write a naive "
++    "brute-force reference implementation and verify the given solution against it on "
++    "many small randomized inputs. Structure:\n"
++    "  1. Define a slow but obviously-correct `ref` function (same signature as the "
++    "solution).\n"
++    "  2. Use a seeded RNG (e.g., random.Random(12345)) to generate 50-200 small random "
++    "inputs, staying within limits that keep the whole script under 2 seconds.\n"
++    "  3. For each input, assert solution(*inp) == ref(*inp) with an assertion message "
++    "   containing the failing input, got, and expected.\n"
++    "  4. Add explicit edge-case asserts: empty/degenerate input, single element, "
++    "   duplicates and ties, negatives and zeros, boundary sizes.\n"
++    "  5. Add an input-immutability assert (deepcopy inputs before/after the call).\n"
++    "  6. End with print('ALL_OK').\n"
++    "If the task is NOT amenable to brute-force (parsing, formatting, I/O, exotic APIs), "
++    "instead synthesize 15-40 targeted asserts covering the same edge-case categories. "
++    "Do NOT define the solution function; assume it is already defined."
+ )
+ 
+ 
++def _extract_blocks(text):
++    if not text:
++        return []
++    return re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
++
++
+ def _extract_code(text, entry=None):
+-    if not text:
+-        return ""
+-    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
++    blocks = _extract_blocks(text)
+     if not blocks:
+-        return text.strip()
++        return (text or "").strip()
+     if entry:
+         for b in blocks:
+             if ("def " + entry) in b or ("class " + entry) in b:
+                 return b.strip()
+     return max(blocks, key=len).strip()
++
++
++def _extract_tests(text):
++    blocks = _extract_blocks(text)
++    if not blocks:
++        return (text or "").strip()
++    return max(blocks, key=lambda b: (b.count("assert"), len(b))).strip()
+ 
+ 
+ def _rem_calls(llm):
+@@ -88,7 +113,7 @@
+         f"returncode={res.get('returncode')} timed_out={res.get('timed_out')} "
+         f"error_type={res.get('error_type')}\n"
+         f"STDOUT:\n{(res.get('stdout') or '')[-400:]}\n"
+-        f"STDERR:\n{(res.get('stderr') or '')[-800:]}"
++        f"STDERR:\n{(res.get('stderr') or '')[-1000:]}"
+     )
+ 
+ 
+@@ -101,40 +126,41 @@
+     return u
+ 
+ 
+-def _adv_user(prompt, code):
++def _diff_test_user(prompt, code, entry):
+     return (
+-        "Write a short Python test script (12-35 lines) with top-level assert statements "
+-        "(no pytest, no unittest). Import only from the standard library. The script is "
+-        "concatenated AFTER the solution, so the entry function is already in scope - do "
+-        "NOT redefine it. " + _CHECKLIST +
+-        "\n\nTASK SPEC:\n" + prompt +
++        _DIFF_GUIDE +
++        "\n\nThe entry function is `" + (entry or "the solution") + "` (already in "
++        "scope). Do NOT redefine it. Import stdlib modules at the top.\n\n"
++        "TASK SPEC:\n" + prompt +
+         "\n\nCURRENT SOLUTION:\n```python\n" + code + "\n```"
+     )
+ 
+ 
+-def _synthesize_tests(llm, prompt, code, entry):
++def _gen_differential_tests(llm, prompt, code, entry):
+     resp = _call(
+         llm,
+         [{"role": "system", "content": _TEST_SYS},
+-         {"role": "user", "content": _adv_user(prompt, code)}],
+-        900, temp=0.3,
+-    )
+-    return _extract_code(resp or "", entry) if resp else ""
+-
+-
+-def _repair_with_extra(llm, prompt, best, tests, adv, ares, entry):
++         {"role": "user", "content": _diff_test_user(prompt, code, entry)}],
++        1200, temp=0.3,
++    )
++    return _extract_tests(resp) if resp else ""
++
++
++def _repair_against_extra(llm, prompt, best, tests, extra, res, entry):
+     fix_user = (
+-        "This solution passes the public tests but FAILS the additional edge-case tests "
+-        "below. Fix the solution so ALL tests (public + edge-case) pass. Keep the same "
+-        "entry function and return ONLY the full corrected code in a single ```python ... ``` "
+-        "block.\n\nTASK SPEC:\n" + prompt +
++        "This solution passes the public tests but FAILS the additional verification "
++        "tests below. Diagnose the root cause and return the FULL corrected solution in "
++        "a single ```python ... ``` block. Keep the same entry function. "
++        "IMPORTANT: first decide whether the ADDITIONAL TEST itself is buggy (e.g. a "
++        "wrong reference oracle). If so, preserve a solution that satisfies the spec and "
++        "passes the public tests.\n\nTASK SPEC:\n" + prompt +
+         "\n\nCURRENT SOLUTION:\n```python\n" + best + "\n```"
+     )
+     if tests:
+         fix_user += "\n\nPUBLIC TESTS:\n```python\n" + tests + "\n```"
+     fix_user += (
+-        "\n\nEDGE-CASE TESTS:\n```python\n" + adv + "\n```"
+-        "\n\nFAILURE:\n" + _fmt_failure(ares)
++        "\n\nADDITIONAL VERIFICATION TESTS:\n```python\n" + extra + "\n```"
++        "\n\nFAILURE:\n" + _fmt_failure(res)
+     )
+     resp = _call(
+         llm,
+@@ -155,8 +181,8 @@
+     verified = False
+     last_res = None
+ 
+-    # Phase A: generate / repair loop against public tests (up to 3 attempts).
+-    for attempt in range(3):
++    # Phase A: generate / repair against public tests (up to 2 attempts).
++    for attempt in range(2):
+         if attempt == 0 or not best:
+             user = base_user
+         else:
+@@ -188,23 +214,23 @@
+             break
+         last_res = res
+ 
+-    # Phase B: checklist-driven adversarial test synthesis -> verify -> repair.
++    # Phase B: differential-oracle / edge-case verification -> repair.
+     if (
+         verified and best
+         and _rem_calls(llm) >= 1
+         and _rem_tokens(llm) >= 1200
+         and _rem_execs(sandbox) >= 1
+     ):
+-        adv = _synthesize_tests(llm, prompt, best, entry)
+-        if adv:
+-            ares = _run(sandbox, best, adv)
+-            if ares and not ares.get("passed"):
+-                cand = _repair_with_extra(llm, prompt, best, tests, adv, ares, entry)
++        extra = _gen_differential_tests(llm, prompt, best, entry)
++        if extra:
++            xres = _run(sandbox, best, extra)
++            if xres and not xres.get("passed"):
++                cand = _repair_against_extra(llm, prompt, best, tests, extra, xres, entry)
+                 if cand and cand != best:
+                     pr = _run(sandbox, cand, tests) if tests else {"passed": True}
+                     if pr and pr.get("passed"):
+-                        ar = _run(sandbox, cand, adv)
+-                        if ar and ar.get("passed"):
++                        xr = _run(sandbox, cand, extra)
++                        if xr and xr.get("passed"):
+                             best = cand
+ 
+     if not best:

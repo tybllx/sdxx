@@ -1,0 +1,159 @@
+--- node_07.py
++++ node_09.py
+@@ -1,23 +1,33 @@
+ import re
+ 
+-HARNESS_VERSION = "gen_4_contract_edge_loop"
++HARNESS_VERSION = "gen_5_state_isolation_edge_loop"
+ 
+ SYS_CODER = (
+     "You are an expert Python programmer. Before writing code, internally enumerate "
+-    "the behavioral contract from the spec: (1) exact signature/name of the required top-level "
+-    "function, (2) return type & shape, (3) ordering and TIE-BREAK rules, (4) boundary/zero/"
+-    "negative/degenerate inputs, (5) strict-mode exceptions and error types, (6) state isolation "
+-    "across repeated calls, (7) complexity constraints. Implement the contract precisely. "
+-    "Return ONLY valid, self-contained, standard-library-only Python in one ```python``` block."
++    "the behavioral contract: (1) exact signature/name of the required top-level "
++    "function or class, (2) return type & shape including DEFAULT VALUES returned for "
++    "missing/degenerate inputs, (3) ordering / TIE-BREAK rules, (4) boundary values "
++    "(zero, negative, empty, single element, very large), (5) strict-mode exceptions "
++    "& error types, (6) STATE ISOLATION — never use mutable class attributes as "
++    "instance state; separate instances must not share mutable containers; repeated "
++    "calls must not leak state; class-level defaults must be immutable or copied per "
++    "instance, (7) complexity constraints. Implement to satisfy EVERY rule precisely. "
++    "Return ONLY valid, self-contained, standard-library-only Python in one "
++    "```python``` block."
+ )
+ 
+ SYS_CHECK = (
+-    "You write adversarial assertions for a Python function named `{entry}`. "
++    "You write adversarial assertions for a Python symbol named `{entry}`. "
+     "Output ONLY plain `assert` statements, one per line, each ending with a short "
+-    "`# rule: <spec rule tested>` comment. No imports/defs/prints. Each assert must call "
+-    "`{entry}` directly. Target: empty/degenerate inputs, single element, ties/equal sort keys, "
+-    "boundary numbers, zero/negative params, explicit tie-break order, idempotence, "
+-    "state isolation between calls, strict-mode exceptions, non-ASCII."
++    "`# rule: <spec rule tested>` comment. No imports/defs/prints. Each assert must "
++    "call `{entry}` directly (or, if `{entry}` is a class, instantiate it). Focus on "
++    "behaviors NOT already covered by the public tests: empty/degenerate inputs, single "
++    "element, ties, boundary numbers, zero/negative params, explicit tie-break order, "
++    "idempotence, MISSING-KEY default returns, strict-mode exception types, non-ASCII. "
++    "For stateful objects especially: instantiate TWO independent instances and assert "
++    "their state is isolated; assert method calls mutate ONLY that instance; assert "
++    "class-level fixtures are not shared; assert read/get on a fresh instance returns "
++    "the documented default."
+ )
+ 
+ 
+@@ -70,7 +80,7 @@
+         if not ln.startswith("assert ") or entry not in ln:
+             continue
+         out.append(ln)
+-    return "\n".join(out[:8])
++    return "\n".join(out[:10])
+ 
+ 
+ def solve(task: dict, llm, sandbox) -> str:
+@@ -82,13 +92,14 @@
+     # ---- Phase 1: contract-enriched initial generation ----
+     user = prompt
+     if starter:
+-        user += ("\n\nExisting (possibly buggy) code:\n```python\n"
+-                 + starter + "\n```")
++        user += ("\n\nExisting (possibly buggy) code:\n```python\n" + starter + "\n```")
+     user += (
+         "\n\nBefore coding, list (briefly, in comments at top of the code) every rule from the "
+-        "spec you will honor: signature, return shape, ordering/tie-break, boundaries (zero/"
+-        "negative/empty), strict-mode exceptions, state isolation. Then implement to satisfy "
+-        "EVERY rule. Ensure a top-level `def " + entry + "(...)` exists at module scope."
++        "spec you will honor: signature, return shape & defaults, ordering/tie-break, boundaries "
++        "(zero/negative/empty), strict-mode exceptions, STATE ISOLATION (no mutable class "
++        "attributes as instance state; no state leaking between instances or calls). Then "
++        "implement to satisfy EVERY rule. Ensure a top-level "
++        "`def " + entry + "(...)` (or class) exists at module scope."
+     )
+     code = _extract_code(_call(
+         llm,
+@@ -103,7 +114,7 @@
+     # Targeted retry if entry point missing (truncation/rename guards)
+     if entry not in code and llm.remaining_calls > 0 and llm.remaining_tokens > 900:
+         retry_user = (
+-            prompt + "\n\nYour previous code did NOT define top-level `def " + entry + "`. "
++            prompt + "\n\nYour previous code did NOT define top-level `" + entry + "`. "
+             "Rewrite the full solution and define `def " + entry + "(...)` at module level."
+         )
+         newcode = _extract_code(_call(
+@@ -149,24 +160,29 @@
+ 
+     edge_user = (
+         prompt + "\n\nImplementation:\n```python\n" + code + "\n```\n\n"
+-        "Write 6-8 concise edge-case assert statements that would most likely catch hidden-test "
+-        "failures. Prioritize: tie-breaking order, empty/single/degenerate inputs, zero/negative "
+-        "parameter variations, state isolation across calls, strict-mode exception types. "
++        "Public tests (do NOT duplicate these — target behaviors they miss):\n"
++        "```python\n" + (public_tests[-1200:] if public_tests else "(none)") + "\n```\n\n"
++        "Write 8-10 concise edge-case assert statements most likely to catch hidden-test "
++        "failures. Prioritize: instance-state isolation & shared-mutable-default bugs, "
++        "missing-key default returns, tie-breaking order, empty/single/degenerate inputs, "
++        "zero/negative parameter variations, strict-mode exception types. "
+         "End each assert with `# rule: <spec rule>`."
+     )
+     edge_raw = _call(
+         llm,
+         [{"role": "system", "content": SYS_CHECK.format(entry=entry)},
+          {"role": "user", "content": edge_user}],
+-        max_tokens=600, temperature=0.4,
++        max_tokens=700, temperature=0.4,
+     )
+     edge_tests = _clean_tests(edge_raw, entry)
+-    if not edge_tests:
++    if edge_tests.count("\n") + 1 < 2:
+         return code
+ 
+     edge_res = _run(sandbox, code, edge_tests)
+     if edge_res.get("passed"):
+         return code
++    if "SyntaxError" in (edge_res.get("stderr") or ""):
++        return code  # malformed generated test, not a code bug
+ 
+     # ---- Phase 4: verification-guarded edge-case repair (up to 2 rounds) ----
+     for _round in range(2):
+@@ -175,9 +191,10 @@
+         tb = (edge_res.get("stderr") or "")[-1500:]
+         fix_user = (
+             prompt + "\n\nCode:\n```python\n" + code + "\n```\n\n"
+-            "The following edge-case tests failed:\n" + edge_tests + "\n\n"
++            "These edge-case tests failed:\n" + edge_tests + "\n\n"
+             "Traceback:\n" + tb +
+-            "\n\nFix the bug without breaking existing behavior. Re-check tie-breaking, "
++            "\n\nFix the bug without breaking existing behavior. Re-check state isolation "
++            "(no shared mutable class attributes), missing-key defaults, tie-breaking, "
+             "boundary, and strict-mode behaviors. Return complete corrected code in a "
+             "```python``` block."
+         )
+@@ -189,7 +206,6 @@
+         if not fixed or fixed == code:
+             return code
+ 
+-        # Verify fix against public + edge together
+         if sandbox.remaining_execs > 0:
+             check = _run(sandbox, fixed, (public_tests + "\n" + edge_tests).strip())
+         else:
+@@ -197,9 +213,8 @@
+         if check.get("passed"):
+             return fixed
+ 
+-        # If only public still passes but edges still fail, keep the new code and iterate
+         if sandbox.remaining_execs > 0:
+-            pub_check = _run(sandbox, fixed, public_tests)
++            pub_check = _run(sandbox, fixed, public_tests) if public_tests else {"passed": True}
+             if pub_check.get("passed"):
+                 code = fixed
+                 edge_res = _run(sandbox, code, edge_tests) if sandbox.remaining_execs > 0 else check
+@@ -207,5 +222,5 @@
+                     return code
+                 continue
+             else:
+-                return code  # new code broke public -> revert to prior passing code
++                return code  # new code broke public -> revert
+     return code

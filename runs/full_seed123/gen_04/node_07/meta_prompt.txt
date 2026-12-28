@@ -1,0 +1,158 @@
+=== EVOLUTION CONTEXT (Generation 4, Candidate 1) ===
+Parent Node: node_06 (gen=3, fitness_evo=0.7690, pass_rate_evo=0.7778, LOC=84)
+
+=== ARCHIVE LINEAGE SUMMARY ===
+NodeID | Parent | Gen | Status | EvoPass | PubPass | Fitness | AvgCalls | AvgTok | LOC | Summary
+node_00 | - | 0 | accepted | 0.778 | 0.889 | 0.773 | 1.00 | 1406 | 62 | Single-shot code generation without sandbox feedback.
+node_01 | node_00 | 1 | evaluated_suboptimal | 0.556 | 0.611 | 0.533 | 3.06 | 6830 | 174 | Replaced single-shot generation with (a) a 3-call public-test fixup loop that feeds back s
+node_02 | node_00 | 1 | evaluated_suboptimal | 0.722 | 0.833 | 0.709 | 1.50 | 3861 | 175 | Completed the previously-truncated `repair_user` f-string and the entire repair loop body,
+node_03 | node_00 | 2 | evaluated_suboptimal | 0.611 | 0.722 | 0.598 | 2.00 | 4040 | 115 | Rewrote the harness from single-shot to a 2-call pipeline: (1) initial generation with an 
+node_04 | node_00 | 2 | rejected_gate | 0.000 | 0.000 | -1.000 | 0.00 | 0 | 0 | Rewrote the single-shot harness into a 3-stage pipeline: (1) initial spec-aware generation
+node_05 | node_00 | 3 | evaluated_suboptimal | 0.611 | 0.778 | 0.592 | 2.28 | 6034 | 145 | Added a strong edge-case checklist to the initial prompt; added a sandbox-verified 2-round
+node_06 | node_00 | 3 | accepted | 0.778 | 0.833 | 0.769 | 2.00 | 2828 | 84 | Replaced single-shot generation with a lean 2-call plan-then-code pipeline: call 1 asks fo
+
+=== PARENT EVALUATION FEEDBACK ===
+Evolution Set Performance: hidden_pass_rate=0.778 (14/18), public_pass_rate=0.833 (15/18), public_to_hidden_gap=0.056 (1 tasks passed public tests ONLY and failed hidden tests).
+Resource Usage: avg_calls=2.00, avg_tokens=2828, avg_execs=0.00, harness_crashes=0.
+Error Taxonomy on Failed Tasks: {"AssertionError": 1, "SyntaxError": 3}
+Category Breakdown: {"parser_dsl": {"total": 5, "passed": 4, "pass_rate": 0.8}, "stateful_sys": {"total": 4, "passed": 3, "pass_rate": 0.75}, "algo_constrained": {"total": 6, "passed": 4, "pass_rate": 0.6667}, "data_transform": {"total": 3, "passed": 3, "pass_rate": 1.0}}
+
+Representative Failed Task Traces (from D_evo):
+
+[Failure 1] category=algo_constrained | status=PASSED_PUBLIC_BUT_FAILED_HIDDEN | error_type=AssertionError | calls=2 | execs=0 | tokens=2147
+HarnessError: None
+Traceback/Stderr:
+Traceback (most recent call last):
+  File "e:\sdxx\.sandbox_tmp\run_117e18b6b0c4\runner.py", line 86, in <module>
+    assert schedule_jobs(jobs2, gap=0, max_jobs=3) == (15, ["a", "b", "c"])
+AssertionError
+
+[Failure 2] category=stateful_sys | status=FAILED_PUBLIC_AND_HIDDEN | error_type=SyntaxError | calls=2 | execs=0 | tokens=3749
+HarnessError: None
+Traceback/Stderr:
+File "e:\sdxx\.sandbox_tmp\run_2ae115a4e657\runner.py", line 2
+    from __future__ import annotations
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+SyntaxError: from __future__ imports must occur at the beginning of the file
+
+[Failure 3] category=parser_dsl | status=FAILED_PUBLIC_AND_HIDDEN | error_type=SyntaxError | calls=2 | execs=0 | tokens=4349
+HarnessError: None
+Traceback/Stderr:
+SyntaxError: expected ':' (line 311)
+
+[Failure 4] category=algo_constrained | status=FAILED_PUBLIC_AND_HIDDEN | error_type=SyntaxError | calls=2 | execs=0 | tokens=2541
+HarnessError: None
+Traceback/Stderr:
+File "e:\sdxx\.sandbox_tmp\run_937706bf1d5a\runner.py", line 2
+    from __future__ import annotations
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+SyntaxError: from __future__ imports must occur at the beginning of the file
+
+=== PARENT HARNESS SOURCE (`node_06`) ===
+```python
+"""
+Generation 3 Harness (plan-then-code).
+
+Contract:
+    def solve(task: dict, llm, sandbox) -> str
+
+A two-phase prompt pipeline:
+  1. A small LLM call asks the model to externalize a concise plan:
+     algorithm sketch + exhaustive edge-case checklist (empty/degenerate inputs,
+     ties, boundaries, strict/invalid inputs, large inputs, state isolation).
+  2. A second LLM call generates the final code with the plan prepended to the
+     user message, so every listed corner case must be addressed explicitly.
+
+Budget-safe: respects llm.remaining_calls / llm.remaining_tokens; uses no
+sandbox executions.
+"""
+
+import re
+
+HARNESS_VERSION = "gen_3_plan_then_code"
+
+SYSTEM_CODE = (
+    "You are an expert Python programmer. Return ONLY valid, concise, "
+    "self-contained Python code inside a ```python ... ``` block that "
+    "satisfies the specification and handles every edge case."
+)
+
+SYSTEM_PLAN = "You are a meticulous software architect. Produce concise plans only."
+
+
+def _extract_code(text: str) -> str:
+    if not text:
+        return ""
+    lines = text.splitlines()
+    blocks, in_block, buf = [], False, []
+    for ln in lines:
+        st = ln.strip()
+        if not in_block:
+            if re.match(r"^```(?:python|py)?\s*$", st, flags=re.IGNORECASE):
+                in_block, buf = True, []
+        else:
+            if st == "```":
+                blocks.append("\n".join(buf).strip())
+                in_block = False
+            else:
+                buf.append(ln)
+    if in_block and buf:
+        blocks.append("\n".join(buf).strip())
+    if blocks:
+        return max(blocks, key=len).strip()
+    return text.strip()
+
+
+def solve(task: dict, llm, sandbox) -> str:
+    prompt = task["prompt"]
+    starter = task.get("starter_code") or ""
+    base = prompt
+    if starter:
+        base += "\n\nExisting/buggy code to fix:\n```python\n" + starter + "\n```"
+
+    # Phase 1 - concise plan + edge-case checklist (skipped under tight budget).
+    plan_text = ""
+    if llm.remaining_calls > 1 and llm.remaining_tokens > 2500:
+        plan_prompt = base + (
+            "\n\nProduce a CONCISE plan (<= 12 lines total):\n"
+            "  1) Algorithm sketch (2-3 bullets).\n"
+            "  2) Exhaustive EDGE-CASE checklist covering, where relevant: "
+            "empty/degenerate inputs, single-element inputs, ties and tie-breaking, "
+            "off-by-one boundaries, min/max limits, strict/invalid inputs, "
+            "large-input performance, and state isolation across calls.\n"
+            "  3) One short sentence per edge case stating how you will handle it.\n"
+            "Do NOT write code yet."
+        )
+        plan_text = llm.generate(
+            [
+                {"role": "system", "content": SYSTEM_PLAN},
+                {"role": "user", "content": plan_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=450,
+        )
+
+    # Phase 2 - code generation, anchored on the plan.
+    code_prompt = base
+    if plan_text:
+        code_prompt += "\n\nPlan to follow:\n" + plan_text.strip()
+    code_prompt += (
+        "\n\nNow write the complete solution. Explicitly handle every edge case "
+        "in the plan above. Return ONLY a ```python ... ``` block."
+    )
+
+    response = llm.generate(
+        [
+            {"role": "system", "content": SYSTEM_CODE},
+            {"role": "user", "content": code_prompt},
+        ],
+        temperature=0.2,
+        max_tokens=2400,
+    )
+    return _extract_code(response)
+```
+
+=== DESIGN GUIDANCE ===
+Focus on the highest-impact structural bottleneck observed in the parent.
+Remember: Passing `public_tests` alone is NOT enough — hidden tests probe corner cases, empty/degenerate inputs, large-input time complexity, tie-breaking, state isolation, and strict error handling. Think carefully about what general agentic Harness mechanisms close the public-to-hidden gap while staying within the 6-call / 16000-token budget.
+Produce the complete improved `harness.py` now.

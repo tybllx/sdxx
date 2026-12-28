@@ -1,0 +1,259 @@
+<hypothesis>Two failure modes dominate the public-to-hidden gap: (a) subtle edge cases (gap=0 / max_jobs tie-breaking) that public tests miss and a single generic "harden" prompt rarely surfaces, and (b) time-complexity blowups on stateful-system tasks. A cheap AST-based static audit (loop-nesting depth, module-level mutable state, unmemoized recursion) plus the elapsed-time of the public test run gives *concrete, task-general* signals that can be fed into a structured "spec-vs-code" audit pass prompting the LLM to explicitly enumerate missed requirements before returning revised code. This replaces the vaguer `_harden` pass with a more targeted, information-rich audit, but preserves the safe fallback to the best public-passing code.</hypothesis>
+
+<changes>Added `_audit_static` (generic AST-based detection of deep loop nesting, module-level mutable state, unmemoized recursion) and replaced the blind `_harden` pass with a spec-vs-code `_audit_revise` pass whose prompt injects those notes plus an elapsed-time complexity warning; kept the safest fallback (never adopt a revision that fails public tests) and tightened token/exec gating. Fixed the missing top-level `def solve(task, llm, sandbox) -> str`.</changes>
+
+<code_python>
+"""
+Generation 5.0 Harness — AST-based static audit (complexity / state / recursion)
++ spec-vs-code audit pass to close the public-to-hidden generalization gap.
+
+Contract:
+    def solve(task: dict, llm, sandbox) -> str
+
+Task fields:
+    - task["task_id"], task["category"], task["prompt"], task["entry_point"]
+    - task["public_tests"]: str   (visible tests runnable in sandbox)
+    - task["starter_code"]: str   (optional buggy code to fix)
+
+Interfaces:
+    - llm.generate(messages, temperature=0.2, max_tokens=1800) -> str
+      Properties: llm.remaining_calls, llm.remaining_tokens
+    - sandbox.run_code(code, test_code="", timeout=3.0) -> dict
+      Returns: "passed", "returncode", "stdout", "stderr", "timed_out",
+               "elapsed_s", "error_type"
+      Properties: sandbox.remaining_execs, sandbox.execs_used
+"""
+
+import ast
+import re
+
+HARNESS_VERSION = "gen_5_audit_static_probe"
+
+
+# ---------------------------------------------------------------------------
+# Code extraction / cleaning
+# ---------------------------------------------------------------------------
+
+def _extract_code(text: str) -> str:
+    if not text:
+        return ""
+    blocks = []
+    in_block = False
+    buf = []
+    for ln in text.splitlines():
+        st = ln.strip()
+        if not in_block:
+            if re.match(r"^```(?:python|py)?\s*$", st, flags=re.IGNORECASE):
+                in_block = True
+                buf = []
+        else:
+            if st == "```":
+                blocks.append("\n".join(buf).strip())
+                in_block = False
+                buf = []
+            else:
+                buf.append(ln)
+    if in_block and buf:
+        blocks.append("\n".join(buf).strip())
+    if blocks:
+        return max(blocks, key=len).strip()
+    return text.strip()
+
+
+def _sanitize_code(code: str) -> str:
+    if not code:
+        return ""
+    code = re.sub(r"^```(?:python|py)?\s*\n", "", code, count=1, flags=re.IGNORECASE)
+    code = re.sub(r"\n```\s*$", "", code, count=1)
+    lines = code.splitlines()
+    filtered = []
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("from __future__ import") or s.startswith("from __future__"):
+            continue
+        filtered.append(ln)
+    code = "\n".join(filtered)
+    return code.strip()
+
+
+def _shorten(s, limit: int = 1200) -> str:
+    if not s:
+        return ""
+    s = str(s)
+    return s if len(s) <= limit else s[:limit] + "\n...[truncated]"
+
+
+# ---------------------------------------------------------------------------
+# Static AST pre-check — enforces entry point at MODULE scope.
+# ---------------------------------------------------------------------------
+
+def _iter_module_scope(nodes):
+    """Yield AST nodes reachable at module scope without entering function
+    or class bodies."""
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+
+
+def _static_check(code: str, entry_point: str):
+    """Return (ok, reason). ok=True iff code parses and defines entry_point
+    at module scope."""
+    if not code or not code.strip():
+        return False, "Empty code returned."
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        return False, "SyntaxError: %s" % (e,)
+    except Exception as e:
+        return False, "Parse error: %s" % (e,)
+
+    if not entry_point:
+        return True, ""
+
+    found = False
+    for node in _iter_module_scope(tree.body):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == entry_point:
+                found = True
+                break
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == entry_point:
+                    found = True
+                    break
+            if found:
+                break
+        elif isinstance(node, ast.AnnAssign):
+            tgt = node.target
+            if isinstance(tgt, ast.Name) and tgt.id == entry_point:
+                found = True
+                break
+
+    if not found:
+        return False, (
+            "Entry point '%s' is not defined at module (top) level. Name errors "
+            "often indicate it was nested inside another function or class, or "
+            "misspelled." % entry_point
+        )
+    return True, ""
+
+
+# ---------------------------------------------------------------------------
+# Static AST audit — task-agnostic risk heuristics.
+# ---------------------------------------------------------------------------
+
+def _audit_static(code: str, entry_point: str = ""):
+    """Return a list of cautionary notes (empty when nothing stands out)."""
+    notes = []
+    if not code:
+        return notes
+    try:
+        tree = ast.parse(code)
+    except Exception:
+        return notes
+
+    # 1. Loop nesting depth -> time-complexity red flag.
+    def _loop_depth(node, depth):
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            depth += 1
+        best = depth
+        for ch in ast.iter_child_nodes(node):
+            best = max(best, _loop_depth(ch, depth))
+        return best
+
+    try:
+        max_depth = _loop_depth(tree, 0)
+    except Exception:
+        max_depth = 0
+    if max_depth >= 3:
+        notes.append(
+            "Loop nesting depth is %d — HIGH RISK of TLE on large inputs. "
+            "Consider hash-map lookups, sorting, or memoization to reduce "
+            "from O(n^3)/O(n^2) to O(n log n)/O(n)." % max_depth
+        )
+
+    # 2. Module-level mutable state -> cross-call state isolation hazard.
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            val = node.value
+            if isinstance(val, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
+                notes.append(
+                    "Module-level mutable container is defined — hidden tests may "
+                    "invoke the entry point multiple times and can be corrupted by "
+                    "persistent state. Prefer re-initializing inside the function."
+                )
+                break
+
+    # 3. Self-recursion without obvious memoization.
+    memo_hint = ("lru_cache" in code) or ("@cache" in code) or ("cache" in code.lower()) or ("memo" in code.lower())
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            name = node.name
+            self_call = False
+            for sub in ast.walk(node):
+                if (isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id == name):
+                    self_call = True
+                    break
+            if self_call and not memo_hint:
+                notes.append(
+                    "Recursive function without obvious memoization — confirm "
+                    "exponential blowup / recursion-depth limits will not hit the "
+                    "hidden-test size."
+                )
+                break
+
+    return notes
+
+
+# ---------------------------------------------------------------------------
+# Error categorization -> tailored repair hint
+# ---------------------------------------------------------------------------
+
+def _diagnose(result: dict):
+    et = (result.get("error_type") or "").lower()
+    stderr = result.get("stderr") or ""
+    timed_out = bool(result.get("timed_out")) or ("timeout" in et)
+    if timed_out:
+        return (
+            "timeout",
+            "TIMEOUT: your code is too slow. Re-examine algorithmic complexity — "
+            "avoid nested loops over large inputs, prefer O(n log n) or O(n) "
+            "approaches, and precompute / cache results where possible.",
+        )
+    if "syntax" in et or "SyntaxError" in stderr:
+        return (
+            "syntax",
+            "SYNTAX ERROR: return a complete, self-contained, valid Python module. "
+            "Make sure the code is not truncated and that indentation is consistent.",
+        )
+    if "assert" in et or "AssertionError" in stderr:
+        return (
+            "assertion",
+            "ASSERTION FAILED: a test failed. Re-read the specification carefully and "
+            "double-check edge cases: empty inputs, single-element inputs, duplicates, "
+            "ties, negative / zero values, boundary conditions, and tie-breaking rules.",
+        )
+    if "name" in et or "NameError" in stderr:
+        return (
+            "name",
+            "NAME ERROR: a variable or function is undefined. Check spellings, "
+            "parameters, and any imports (only stdlib is allowed). Ensure the "
+            "entry-point function is defined at module top level.",
+        )
+    if "type" in et or "TypeError" in stderr:
+        return (
+            "type",
+            "TYPE ERROR: argument or return types are wrong. Match the signature "
+            "and return types described in the specification exactly.",
+        )
+    if "index" in et or "IndexError" in stderr:
+        return (
+            "index",
+            "INDEX ERROR: list index out of range. Guard access for

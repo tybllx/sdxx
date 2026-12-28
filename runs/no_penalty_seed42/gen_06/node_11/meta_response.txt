@@ -1,0 +1,484 @@
+<hypothesis>The previous submission was rejected only because the file was truncated mid-emission and the required top-level `def solve(task, llm, sandbox) -> str` signature was missing. Re-emitting a complete, self-contained module that adds two general public→hidden gap closers — (a) an AST complexity audit that triggers targeted performance hardening (attack on the observed TimeoutError), and (b) LLM-synthesized adversarial edge-case probes executed in the sandbox with a guarded, revert-safe repair step (attack on the observed AssertionError) — should raise hidden pass rate without any task-specific logic.</hypothesis>
+
+<changes>Re-added the complete top-level `def solve(task: dict, llm, sandbox) -> str`; added `_complexity_audit` (AST loop-nesting detection) to steer a performance-hardening pass, and a budget-gated `_gen_extra_tests` → sandbox probe → `_repair_for_probe` loop that only accepts a repair when it passes BOTH public tests and the synthesized probe (otherwise reverts).</changes>
+
+<code_python>
+"""
+Generation 5.0 Harness — static verification, complexity audit, LLM-synthesized
+adversarial edge probes, budget-gated repair with fresh-restart fallback.
+
+Contract:
+    def solve(task: dict, llm, sandbox) -> str
+
+Task fields:
+    - task["task_id"], task["category"], task["prompt"], task["entry_point"]
+    - task["public_tests"]: str   (visible tests runnable in sandbox)
+    - task["starter_code"]: str   (optional buggy code to fix)
+
+Interfaces:
+    - llm.generate(messages, temperature=0.2, max_tokens=1800) -> str
+      Properties: llm.remaining_calls, llm.remaining_tokens
+    - sandbox.run_code(code, test_code="", timeout=3.0) -> dict
+      Returns: "passed", "returncode", "stdout", "stderr", "timed_out",
+               "elapsed_s", "error_type"
+      Properties: sandbox.remaining_execs, sandbox.execs_used
+"""
+
+import ast
+import re
+
+HARNESS_VERSION = "gen_5_0_edge_probe_audit"
+
+
+# ---------------------------------------------------------------------------
+# Code extraction / cleaning
+# ---------------------------------------------------------------------------
+
+def _extract_code(text: str) -> str:
+    if not text:
+        return ""
+    blocks = []
+    in_block = False
+    buf = []
+    for ln in text.splitlines():
+        st = ln.strip()
+        if not in_block:
+            if re.match(r"^```(?:python|py)?\s*$", st, flags=re.IGNORECASE):
+                in_block = True
+                buf = []
+        else:
+            if st == "```":
+                blocks.append("\n".join(buf).strip())
+                in_block = False
+                buf = []
+            else:
+                buf.append(ln)
+    if in_block and buf:
+        blocks.append("\n".join(buf).strip())
+    if blocks:
+        return max(blocks, key=len).strip()
+    return text.strip()
+
+
+def _sanitize_code(code: str) -> str:
+    if not code:
+        return ""
+    code = re.sub(r"^```(?:python|py)?\s*\n", "", code, count=1, flags=re.IGNORECASE)
+    code = re.sub(r"\n```\s*$", "", code, count=1)
+    lines = code.splitlines()
+    filtered = []
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("from __future__ import"):
+            continue
+        if s.startswith("from __future__"):
+            continue
+        filtered.append(ln)
+    code = "\n".join(filtered)
+    return code.strip()
+
+
+def _shorten(s, limit: int = 1200) -> str:
+    if not s:
+        return ""
+    s = str(s)
+    return s if len(s) <= limit else s[:limit] + "\n...[truncated]"
+
+
+# ---------------------------------------------------------------------------
+# Static AST pre-check — enforces entry point at MODULE scope.
+# ---------------------------------------------------------------------------
+
+def _iter_module_scope(nodes):
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+
+
+def _static_check(code: str, entry_point: str):
+    if not code or not code.strip():
+        return False, "Empty code returned."
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        return False, "SyntaxError: %s" % (e,)
+    except Exception as e:
+        return False, "Parse error: %s" % (e,)
+
+    if not entry_point:
+        return True, ""
+
+    found = False
+    for node in _iter_module_scope(tree.body):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == entry_point:
+                found = True
+                break
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == entry_point:
+                    found = True
+                    break
+            if found:
+                break
+        elif isinstance(node, ast.AnnAssign):
+            tgt = node.target
+            if isinstance(tgt, ast.Name) and tgt.id == entry_point:
+                found = True
+                break
+
+    if not found:
+        return False, (
+            "Entry point '%s' is not defined at module (top) level. Name errors "
+            "often indicate it was nested inside another function or class, or "
+            "misspelled." % entry_point
+        )
+    return True, ""
+
+
+# ---------------------------------------------------------------------------
+# Generic AST complexity audit — flags quadratic+ loop nesting so the
+# hardening pass can focus on algorithmic efficiency (timeout protection).
+# ---------------------------------------------------------------------------
+
+def _max_loop_depth(node, depth=0, acc=None):
+    if acc is None:
+        acc = [0]
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        depth += 1
+        if depth > acc[0]:
+            acc[0] = depth
+    for child in ast.iter_child_nodes(node):
+        _max_loop_depth(child, depth, acc)
+    return acc[0]
+
+
+def _complexity_audit(code: str):
+    """Return a list of short warnings for generic performance red flags."""
+    warnings = []
+    try:
+        tree = ast.parse(code)
+    except Exception:
+        return warnings
+    try:
+        depth = _max_loop_depth(tree)
+    except Exception:
+        depth = 0
+    if depth >= 2:
+        warnings.append(
+            "Nested loop depth %d detected — verify this is not O(n^2) or worse "
+            "for the expected input sizes; consider sorting, hashing, heaps, " \
+            "prefix sums, or two-pointer techniques." % depth)
+    if depth >= 3:
+        warnings.append(
+            "Loop depth 3+ detected — strongly suspect super-quadratic work; "
+            "refactor to an O(n log n) or O(n) algorithm.")
+    return warnings
+
+
+# ---------------------------------------------------------------------------
+# Error categorization -> tailored repair hint
+# ---------------------------------------------------------------------------
+
+def _diagnose(result: dict):
+    et = (result.get("error_type") or "").lower()
+    stderr = result.get("stderr") or ""
+    timed_out = bool(result.get("timed_out")) or ("timeout" in et)
+    if timed_out:
+        return (
+            "timeout",
+            "TIMEOUT: your code is too slow. Re-examine algorithmic complexity — "
+            "avoid nested loops over large inputs, prefer O(n log n) or O(n) "
+            "approaches, and precompute / cache results where possible.")
+    if "syntax" in et or "SyntaxError" in stderr:
+        return (
+            "syntax",
+            "SYNTAX ERROR: return a complete, self-contained, valid Python module. "
+            "Make sure the code is not truncated and that indentation is consistent.")
+    if "assert" in et or "AssertionError" in stderr:
+        return (
+            "assertion",
+            "ASSERTION FAILED: a test failed. Re-read the specification carefully "
+            "and double-check edge cases: empty inputs, single-element inputs, "
+            "duplicates, ties, negative / zero values, boundary conditions, and "
+            "tie-breaking rules. Ensure the exact return SHAPE (tuple vs list vs "
+            "scalar) matches what the spec requires.")
+    if "name" in et or "NameError" in stderr:
+        return (
+            "name",
+            "NAME ERROR: a variable or function is undefined. Check spellings, "
+            "parameters, and any imports (only stdlib is allowed). Ensure the "
+            "entry-point function is defined at module top level.")
+    if "type" in et or "TypeError" in stderr:
+        return (
+            "type",
+            "TYPE ERROR: argument or return types are wrong. Match the signature "
+            "and return types described in the specification exactly.")
+    if "index" in et or "IndexError" in stderr:
+        return (
+            "index",
+            "INDEX ERROR: list index out of range. Guard access for empty and "
+            "short lists (n == 0, n == 1).")
+    if "key" in et or "KeyError" in stderr:
+        return (
+            "key",
+            "KEY ERROR: dictionary key missing. Use .get(...) / membership checks "
+            "and handle empty dicts.")
+    if "value" in et or "ValueError" in stderr:
+        return (
+            "value",
+            "VALUE ERROR: an operation received an invalid value. Validate inputs "
+            "and handle degenerate cases.")
+    return (
+        "generic",
+        "TESTS FAILED: review the logic carefully and re-check the specification "
+        "for any subtle requirement you may have missed.")
+
+
+# ---------------------------------------------------------------------------
+# LLM prompt builders
+# ---------------------------------------------------------------------------
+
+def _attempt_generate(task, llm, prior_code: str = "", feedback: str = "",
+                      max_tokens: int = 2400, temperature: float = 0.2) -> str:
+    prompt = task.get("prompt") or ""
+    starter = task.get("starter_code") or ""
+    if starter.strip():
+        prompt += "\n\nExisting/buggy code to fix:\n```python\n" + starter + "\n```"
+
+    if prior_code:
+        prompt = (
+            "Your previous solution failed verification. Please fix it.\n\n"
+            "Previous attempt:\n```python\n" + prior_code + "\n```\n\n"
+            "Diagnostics:\n" + (feedback or "(none)") + "\n\n"
+            "Original specification:\n" + prompt)
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert Python programmer. Return ONLY valid, "
+                "self-contained Python code inside a single ```python ... ``` "
+                "block. Match the required entry-point name exactly and define it "
+                "at MODULE TOP LEVEL. Handle edge cases (empty inputs, single "
+                "elements, duplicates, ties, negative/zero values, boundary "
+                "conditions, tie-breaking) and keep algorithmic complexity "
+                "reasonable for large inputs. Do not rely on non-stdlib imports.")},
+        {"role": "user", "content": prompt},
+    ]
+    resp = llm.generate(messages, temperature=temperature, max_tokens=max_tokens)
+    return _sanitize_code(_extract_code(resp))
+
+
+def _fresh_restart(task, llm, failure_summary: str,
+                   max_tokens: int = 2600, temperature: float = 0.5) -> str:
+    prompt = task.get("prompt") or ""
+    starter = task.get("starter_code") or ""
+    if starter.strip():
+        prompt += "\n\nExisting/buggy code to fix:\n```python\n" + starter + "\n```"
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert Python programmer. Rework the solution from "
+                "scratch to correct the failing behavior. Return ONLY one complete "
+                "self-contained ```python``` code block. The required entry point "
+                "must be defined at module top level.")},
+        {
+            "role": "user",
+            "content": (
+                "A previous attempt failed. Discard its structure and re-implement "
+                "the specification cleanly, paying careful attention to the "
+                "described failure.\n\n"
+                "Prior failures:\n" + (failure_summary or "(none)") + "\n\n"
+                "Specification:\n" + prompt)},
+    ]
+    resp = llm.generate(messages, temperature=temperature, max_tokens=max_tokens)
+    return _sanitize_code(_extract_code(resp))
+
+
+def _harden(task, llm, current_code: str, extra_note: str = "",
+            max_tokens: int = 2400) -> str:
+    prompt = task.get("prompt") or ""
+    note = ("\n\nPerformance note: " + extra_note) if extra_note else ""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert Python programmer performing a code-hardening "
+                "review. Return an improved version of the code that handles ALL "
+                "edge cases robustly while preserving correctness. Return ONLY the "
+                "complete Python code in a single ```python ... ``` block.")},
+        {
+            "role": "user",
+            "content": (
+                "Your solution currently passes the visible tests. Public tests "
+                "typically do NOT cover: empty inputs, single-element inputs, "
+                "duplicates, ties, negative numbers, zero values, large inputs "
+                "(watch time complexity), boundary conditions, tie-breaking rules, "
+                "and exact return shapes/formatting.\n\n"
+                "Specification:\n" + prompt + "\n\n"
+                "Current code:\n```python\n" + current_code + "\n```" + note +
+                "\n\nReturn a hardened version (or the same code if it is already "
+                "robust).")},
+    ]
+    resp = llm.generate(messages, temperature=0.2, max_tokens=max_tokens)
+    return _sanitize_code(_extract_code(resp))
+
+
+def _gen_extra_tests(task, llm, code: str, max_tokens: int = 900) -> str:
+    """Ask the LLM to synthesize assertion-based edge-case tests (no solution
+    redefinition) targeting corners public tests usually miss."""
+    prompt = task.get("prompt") or ""
+    ep = task.get("entry_point") or ""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a Python test engineer. Produce a SHORT snippet of "
+                "assertion-based tests for the function '%s' defined in the code "
+                "below. Do NOT redefine that function or any helpers — assume they "
+                "already exist. Do NOT import anything (stdlib is allowed but keep "
+                "it minimal). Focus ONLY on edge cases public tests likely miss: "
+                "empty inputs, single elements, duplicates, ties, zero/negative "
+                "numbers, boundary values, tie-breaking rules stated in the spec, "
+                "and exact return shape. Use small, deterministic inputs (no random, "
+                "no infinite loops). Return ONLY one ```python``` block containing "
+                "assert statements." % ep)},
+        {
+            "role": "user",
+            "content": (
+                "Specification:\n" + prompt + "\n\n"
+                "Implementation under test:\n```python\n" + code + "\n```\n\n"
+                "Write 3–8 concise assert-based edge tests.")},
+    ]
+    resp = llm.generate(messages, temperature=0.3, max_tokens=max_tokens)
+    return _sanitize_code(_extract_code(resp))
+
+
+def _probe_is_valid(probe: str, entry_point: str) -> bool:
+    if not probe or len(probe.strip()) < 12:
+        return False
+    low = probe.lower()
+    if "while true" in low:
+        return False
+    if re.search(r"\bre\.?random\b", low) and ".random" in low:
+        return False
+    try:
+        tree = ast.parse(probe)
+    except Exception:
+        return False
+    has_assert = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            has_assert = True
+            break
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and entry_point:
+            if node.name == entry_point:
+                return False
+    return has_assert
+
+
+def _repair_for_probe(task, llm, code: str, probe: str, stderr: str,
+                      max_tokens: int = 2200) -> str:
+    prompt = task.get("prompt") or ""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert Python programmer fixing a failing edge-case "
+                "test. If the failing assertion exposes a GENUINE violation of the "
+                "specification, fix the implementation. If the failing test itself "
+                "is wrong (contradicts the spec, or the error is a NameError / "
+                "ImportError / SyntaxError coming from the test snippet), return the "
+                "ORIGINAL code UNCHANGED. Return ONLY one complete self-contained "
+                "```python``` block.")},
+        {
+            "role": "user",
+            "content": (
+                "Specification:\n" + prompt + "\n\n"
+                "Current implementation:\n```python\n" + code + "\n```\n\n"
+                "Auto-generated edge test that FAILED:\n```python\n" + probe + "\n```\n\n"
+                "Failure output:\n" + (stderr or "(none)") + "\n\n"
+                "Return the corrected implementation (or the same code unchanged if "
+                "the test is wrong).")},
+    ]
+    resp = llm.generate(messages, temperature=0.2, max_tokens=max_tokens)
+    return _sanitize_code(_extract_code(resp))
+
+
+# ---------------------------------------------------------------------------
+# Post-pass hardening + adversarial probe phase (budget gated, revert-safe)
+# ---------------------------------------------------------------------------
+
+def _run_public(sandbox, code: str, test_code: str, timeout: float = 4.5) -> dict:
+    try:
+        return sandbox.run_code(code, test_code=test_code, timeout=timeout) or {}
+    except Exception as exc:
+        return {"passed": False, "stderr": str(exc), "stdout": "",
+                "error_type": "HarnessError"}
+
+
+def _post_pass_phase(task, llm, sandbox, code: str, entry_point: str,
+                     public_tests: str) -> str:
+    current = code
+
+    # (A) Complexity-driven hardening (targets timeout-style hidden failures).
+    warns = _complexity_audit(current)
+    if (warns and llm.remaining_calls >= 3 and llm.remaining_tokens >= 5200
+            and sandbox.remaining_execs >= 2):
+        hardened = _harden(task, llm, current, extra_note=" ".join(warns),
+                           max_tokens=min(2400, max(600, llm.remaining_tokens - 400)))
+        if hardened and hardened != current:
+            ok, _ = _static_check(hardened, entry_point)
+            if ok:
+                r = _run_public(sandbox, hardened, public_tests)
+                if r.get("passed"):
+                    current = hardened
+
+    # (B) Adversarial edge-probe synthesis + guarded repair.
+    if (llm.remaining_calls >= 2 and llm.remaining_tokens >= 3600
+            and sandbox.remaining_execs >= 2):
+        probe = _gen_extra_tests(task, llm, current,
+                                 max_tokens=min(900, max(400, llm.remaining_tokens - 600)))
+        if probe and _probe_is_valid(probe, entry_point):
+            pr = _run_public(sandbox, current, probe)
+            if not pr.get("passed"):
+                diag = pr.get("stderr") or pr.get("stdout") or ""
+                if (llm.remaining_calls >= 1 and llm.remaining_tokens >= 2600
+                        and sandbox.remaining_execs >= 2):
+                    fixed = _repair_for_probe(
+                        task, llm, current, probe, _shorten(diag, 1000),
+                        max_tokens=min(2200, max(600, llm.remaining_tokens - 400)))
+                    if fixed and fixed != current:
+                        ok, _ = _static_check(fixed, entry_point)
+                        if ok:
+                            r1 = _run_public(sandbox, fixed, public_tests)
+                            if r1.get("passed") and sandbox.remaining_execs >= 1:
+                                r2 = _run_public(sandbox, fixed, probe)
+                                if r2.get("passed"):
+                                    current = fixed
+    return current
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def solve(task: dict, llm, sandbox) -> str:
+    entry_point = task.get("entry_point") or ""
+    public_tests = task.get("public_tests") or ""
+    has_tests = bool(public_tests.strip())
+
+    best_passing = ""
+    last_code = ""
+    feedback = ""
+    failure_summary = ""
+    fail_streak = 0
+
+    for attempt in range(6):
